@@ -87,7 +87,8 @@ void vt100_init(vt100_t *vt, unsigned cols, unsigned rows)
     vt->cols = cols ? min(cols, VT_COLS) : 1;
     vt->rows = rows ? min(rows, VT_ROWS) : 1;
     vt->bottom = vt->rows - 1;
-    vt->tabs = UINT64_C(0x0101010101010100);
+    for (unsigned col = 8; col < VT_COLS; col += 8)
+        vt->tabs[col] = true;
     vt->wrap = vt->cursor_visible = true;
     for (unsigned y = 0; y < VT_ROWS; ++y)
         blank(vt, y, 0, VT_COLS, (vt_style_t){0});
@@ -376,8 +377,8 @@ static size_t csi(vt100_t *vt, uint8_t final, char *reply)
         case 'S': scroll(vt, vt->top, vt->bottom, n, false); break;
         case 'T': scroll(vt, vt->top, vt->bottom, n, true); break;
         case 'g':
-            if (vt->params[0] == 0) vt->tabs &= ~(UINT64_C(1) << x);
-            else if (vt->params[0] == 3) vt->tabs = 0;
+            if (vt->params[0] == 0) vt->tabs[x] = false;
+            else if (vt->params[0] == 3) memset(vt->tabs, 0, sizeof(vt->tabs));
             break;
         case 'm':
             rendition(vt);
@@ -411,7 +412,7 @@ static void control(vt100_t *vt, uint8_t byte)
     {
         case 8: move(vt, x ? x - 1 : 0, vt->cursor.y); break;
         case 9:
-            do { ++x; } while (x < line_cols(vt) && !(vt->tabs & (UINT64_C(1) << x)));
+            do { ++x; } while (x < line_cols(vt) && !vt->tabs[x]);
             move(vt, x, vt->cursor.y);
             break;
         case 10: case 11: case 12:
@@ -441,7 +442,7 @@ static void escape(vt100_t *vt, uint8_t byte)
         case '8': restore(vt); break;
         case 'D': index_line(vt, false); break;
         case 'E': vt->cursor.x = 0; index_line(vt, false); break;
-        case 'H': vt->tabs |= UINT64_C(1) << vt->cursor.x; break;
+        case 'H': vt->tabs[vt->cursor.x] = true; break;
         case 'M': index_line(vt, true); break;
         case '=': vt->application_keypad = true; break;
         case '>': vt->application_keypad = false; break;

@@ -11,7 +11,10 @@ the on-screen keyboard. **Tab** sends completion, and the arrows send cursor
 sequences. Tap **Ctrl** and then one character to send a control byte, or use
 the physical Ctrl key. Applications running in the TTY interpret those
 control bytes. PhoneUI owns the physical Escape key as its back shortcut.
-The **Esc** button sends Escape to the terminal session.
+The **Esc** button sends Escape to the terminal session. Tap the **54** or
+**80** button to switch between the standard and compact grids. On Elecrow
+both modes reach the indicated width. Narrower displays use the number of
+columns that fit. New sessions start in standard mode.
 
 ## Build and install
 

@@ -11,15 +11,10 @@
 #define EMBEDDED_VIEW "/eviews/terminal/terminal.dmv"
 #define SHELL "dmell"
 #define WAIT_MS 25
-#define ROW_PX 18
-#define COLUMN_PX 8
-#define CONTENT_TOP 50
-#define PADDING 8
 #define COLOR_DEFAULT_FG (VT_BRIGHT_WHITE + 1)
 #define COLOR_BOLD_FG (VT_BRIGHT_WHITE + 2)
 #define COLOR_COUNT (COLOR_BOLD_FG + 1)
-#define BACKGROUND_GROUP_SIZE 6
-#define BACKGROUND_GROUPS ((VT_COLS + BACKGROUND_GROUP_SIZE - 1) / BACKGROUND_GROUP_SIZE)
+#define BACKGROUND_GROUPS ((VT_COLS + TERMINAL_BG_GROUP_SIZE - 1) / TERMINAL_BG_GROUP_SIZE)
 
 /* The dmview "mods" event uses libinput's modifier bits. */
 #define MOD_SHIFT 1u
@@ -30,7 +25,8 @@ typedef struct {
     uint32_t claim;
     dmtty_pty_t tty;
     int pid;
-    bool started, stopped, keyboard, soft_ctrl, blink, input_full;
+    bool started, stopped, keyboard, soft_ctrl, blink, input_full, compact;
+    unsigned width, height;
     unsigned modifiers;
     uint32_t opened, blink_at;
     uint8_t input[256];
@@ -151,11 +147,28 @@ static void keyboard(terminal_t *term, bool wanted)
 
 static void resize(terminal_t *term, unsigned width, unsigned height)
 {
-    unsigned cols = width > 2 * PADDING ? (width - 2 * PADDING) / COLUMN_PX : 1;
-    unsigned rows = height > CONTENT_TOP ? (height - CONTENT_TOP) / ROW_PX : 1;
+    term->width = width;
+    term->height = height;
+    unsigned padding = term->compact ? 0 : 2 * TERMINAL_STANDARD_PADDING;
+    unsigned cell_width = term->compact ? TERMINAL_COMPACT_CELL_WIDTH : TERMINAL_STANDARD_CELL_WIDTH;
+    unsigned limit = term->compact ? VT_COLS : TERMINAL_STANDARD_COLS;
+    unsigned cols = width > padding ? (width - padding) / cell_width : 1;
+    unsigned rows = height > TERMINAL_CONTENT_TOP ? (height - TERMINAL_CONTENT_TOP) / TERMINAL_ROW_HEIGHT : 1;
+    if (cols > limit)
+        cols = limit;
     vt100_resize(&term->vt, cols, rows);
     if (term->tty != NULL)
         (void)dmtty_pty_resize(term->tty, term->vt.cols, term->vt.rows);
+}
+
+static void toggle_columns(terminal_t *term)
+{
+    bool compact = !term->compact;
+    if (libdmview_prop_set_int(term->claim, "compact", compact) == 0)
+    {
+        term->compact = compact;
+        resize(term, term->width, term->height);
+    }
 }
 
 static void event_received(terminal_t *term, const libdmview_event_t *event)
@@ -172,6 +185,8 @@ static void event_received(terminal_t *term, const libdmview_event_t *event)
         resize(term, (uint32_t)event->value >> 16, (uint16_t)event->value);
     else if (strcmp(event->name, "keyboard") == 0 && !term->stopped)
         keyboard(term, !term->keyboard);
+    else if (strcmp(event->name, "columns") == 0)
+        toggle_columns(term);
     else if (strcmp(event->name, "ctrl") == 0 && !term->stopped)
     {
         term->soft_ctrl = !term->soft_ctrl;
@@ -252,9 +267,12 @@ static void paint_background(terminal_t *term, const paint_cell_t *cells, unsign
     for (unsigned group = 0; group < BACKGROUND_GROUPS; ++group)
     {
         int32_t packed = 0;
-        unsigned first = group * BACKGROUND_GROUP_SIZE;
-        for (unsigned col = first + BACKGROUND_GROUP_SIZE; col-- > first;)
+        unsigned first = group * TERMINAL_BG_GROUP_SIZE;
+        for (unsigned offset = TERMINAL_BG_GROUP_SIZE; offset > 0; --offset)
+        {
+            unsigned col = first + offset - 1;
             packed = packed * COLOR_COUNT + (col < cols ? cells[col].bg : VT_DEFAULT);
+        }
         if (term->backgrounds[row][group] != packed)
         {
             char prop[16];
@@ -457,17 +475,15 @@ int main(int argc, char **argv)
         return result;
     }
     DMOD_LOG_INFO("terminal: using display rent %s (%ux%u)\n", display, (unsigned)width, (unsigned)height);
-    vt100_init(&term->vt, VT_COLS, VT_ROWS);
+    vt100_init(&term->vt, TERMINAL_STANDARD_COLS, VT_ROWS);
     term->blink = true;
     term->opened = term->blink_at = dmosi_get_tick_count();
     result = dmtty_pty_create(&term->tty);
+    resize(term, width, height);
     if (result != 0)
         failure(term, "Cannot open TTY", result);
     else
-    {
-        resize(term, width, height);
         keyboard(term, true);
-    }
     libdmview_event_t event;
     while ((result = libdmview_wait_event(term->claim, &event, WAIT_MS)) == 0 || result == -ETIMEDOUT)
     {

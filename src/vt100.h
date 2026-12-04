@@ -5,8 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VT_COLS 54
-#define VT_ROWS 32
+#include "terminal_layout.h"
 
 enum vt_attr { VT_BOLD = 1, VT_UNDERLINE = 2, VT_BLINK = 4, VT_REVERSE = 8 };
 
@@ -33,7 +32,7 @@ typedef struct {
     vt_cell_t cells[VT_ROWS][VT_COLS];
     vt_cursor_t cursor, saved;
     unsigned cols, rows, top, bottom;
-    uint64_t tabs;
+    bool tabs[VT_COLS];
     uint32_t dirty;
     bool wrap, origin, insert, newline, reverse, cursor_visible, application_cursor, application_keypad;
     uint8_t state, private_mode, params_count, charset_target, utf_left, line_attributes[VT_ROWS];
