@@ -27,8 +27,9 @@ cmake --build build
 
 Include the `terminal` package in the dmod-boot external module list. It
 installs the executable, launcher icon, view and monospace font. PhoneUI
-launches it with `--display <rent>`. For local view tests the app also accepts
-`--view <path>`. Closing the view hangs up the TTY and disposes of the shell.
+launches it with `--display <display/rent>`. A valid rent is required. The
+optional `--view <path>` selects the view shown within that rent. Closing
+it hangs up the TTY and disposes of the shell.
 
 ## Emulation
 

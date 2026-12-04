@@ -368,6 +368,12 @@ int main(int argc, char **argv)
         else
             return -EINVAL;
     }
+    const char *separator = display != NULL ? strrchr(display, '/') : NULL;
+    if (separator == NULL || separator == display || separator[1] == '\0')
+    {
+        DMOD_LOG_ERROR("terminal: launch from PhoneUI or pass --display <display/rent>\n");
+        return -EINVAL;
+    }
     if (view == NULL)
     {
         void *file = Dmod_FileOpen(EXTERNAL_VIEW, "rb");
@@ -385,6 +391,15 @@ int main(int argc, char **argv)
         Dmod_Free(term);
         return result;
     }
+    uint16_t width, height;
+    result = libdmview_rent_get_size(term->claim, &width, &height);
+    if (result != 0)
+    {
+        (void)libdmview_release(term->claim);
+        Dmod_Free(term);
+        return result;
+    }
+    DMOD_LOG_INFO("terminal: using display rent %s (%ux%u)\n", display, (unsigned)width, (unsigned)height);
     vt100_init(&term->vt, VT_COLS, VT_ROWS);
     term->blink = true;
     term->opened = term->blink_at = dmosi_get_tick_count();
@@ -393,8 +408,6 @@ int main(int argc, char **argv)
         failure(term, "Cannot open TTY", result);
     else
     {
-        uint16_t width = 480, height = 800;
-        (void)libdmview_rent_get_size(term->claim, &width, &height);
         resize(term, width, height);
         keyboard(term, true);
     }
