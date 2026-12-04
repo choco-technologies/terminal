@@ -2,8 +2,8 @@
 
 Terminal opens a local `dmell` session on its own pseudoterminal. PhoneUI
 discovers it by its launcher icon and passes it a display rent. Terminal opens
-`/dev/ptmx`, obtains the slave path through an ioctl and connects dmell's input,
-output, errors and logs to that path. Terminal reads and writes the master
+the `ptmx` path announced by devfs, obtains the slave path through an ioctl and
+connects dmell's input, output, errors and logs to that path. Terminal reads and writes the master
 handle and sets the grid size through an ioctl.
 
 ## Keys

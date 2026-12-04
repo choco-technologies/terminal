@@ -8,8 +8,8 @@ dmf=./${module}.dmf => ${destination}/${module}.dmf [origin=${dmf_dir}/${module}
 # Compressed module
 dmfc=./${module}.dmfc => ${destination}/${module}.dmfc [origin=${build_dir}/dmfc/${module}.dmfc]
 
-# Dependencies include the dmtty driver accessed through devfs.
-dmd=./${module}.dmd => ${destination}/${module}.dmd [origin=${build_dir}/terminal-runtime.dmd]
+# Dependencies file (if exists)
+dmd=./${module}.dmd => ${destination}/${module}.dmd [origin=${dmf_dir}/${module}.dmd]
 
 # Version information
 version=./${module}_version.txt => ${destination}/${module}_version.txt [origin=${dmf_dir}/${module}_version.txt]

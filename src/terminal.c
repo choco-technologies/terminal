@@ -1,7 +1,7 @@
 #include "dmod.h"
 #include "dmdrvi_ioctl.h"
 #include "dmosi.h"
-#include "dmtty_types.h"
+#include "dmtty.h"
 #include "libdmview.h"
 #include "vt100.h"
 #include <errno.h>
@@ -472,10 +472,18 @@ int main(int argc, char **argv)
     vt100_init(&term->vt, TERMINAL_STANDARD_COLS, VT_ROWS);
     term->blink = true;
     term->blink_at = dmosi_get_tick_count();
-    term->tty = Dmod_FileOpen(DMTTY_PTMX_PATH, "r+");
+    char ptmx_path[DMTTY_MAX_PATH_LEN + 1];
+    result = dmtty_get_ptmx_path(ptmx_path, sizeof(ptmx_path));
+    if (result == 0)
+    {
+        term->tty = Dmod_FileOpen(ptmx_path, "r+");
+        if (term->tty == NULL)
+            result = -ENODEV;
+    }
     resize(term, width, height);
-    result = term->tty != NULL ? start_shell(term) : -ENODEV;
     if (result != 0)
+        failure(term, "Cannot open PTY", result);
+    else if ((result = start_shell(term)) != 0)
         failure(term, "Cannot start dmell", result);
     else
         keyboard(term, true);

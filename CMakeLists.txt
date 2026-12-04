@@ -86,18 +86,12 @@ dmod_add_executable(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
 
 target_include_directories(${DMOD_MODULE_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
-# dmtty is reached through devfs, so its runtime dependency is in the package
-# metadata even though the DMF has no imported dmtty functions.
-set(terminal_view_dependency "libdmview@>=0.23.3<1.0")
-set(terminal_tty_dependency "dmtty@>=1.5<2.0")
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/terminal-runtime.dmd"
-    CONTENT "${terminal_view_dependency}\n${terminal_tty_dependency}\n")
-
+# libdmview: the display (or the rent of it) claimed, the channel of the claim (dmdrvi: its types). dmosi: the waits.
 dmod_link_modules(${DMOD_MODULE_NAME}
     dmdrvi@>=2.5
     dmosi
-    "${terminal_view_dependency}"
-    "${terminal_tty_dependency}"
+    libdmview@>=0.23.3
+    dmtty@>=1.5
 )
 
 # To depend on another module's headers, use:
