@@ -1,7 +1,7 @@
 #include "dmod.h"
 #include "dmdrvi_ioctl.h"
 #include "dmosi.h"
-#include "dmtty.h"
+#include "dmtty_types.h"
 #include "libdmview.h"
 #include "vt100.h"
 #include <errno.h>
@@ -23,12 +23,12 @@
 
 typedef struct {
     uint32_t claim;
-    dmtty_pty_t tty;
+    void *tty;
     int pid;
-    bool started, stopped, keyboard, soft_ctrl, blink, input_full, compact;
+    bool stopped, keyboard, soft_ctrl, blink, input_full, compact;
     unsigned width, height;
     unsigned modifiers;
-    uint32_t opened, blink_at;
+    uint32_t blink_at;
     uint8_t input[256];
     size_t input_size;
     vt100_t vt;
@@ -158,7 +158,10 @@ static void resize(terminal_t *term, unsigned width, unsigned height)
         cols = limit;
     vt100_resize(&term->vt, cols, rows);
     if (term->tty != NULL)
-        (void)dmtty_pty_resize(term->tty, term->vt.cols, term->vt.rows);
+    {
+        dmtty_size_t size = {term->vt.cols, term->vt.rows};
+        (void)Dmod_Ioctl(term->tty, dmtty_ioctl_cmd_set_size, &size);
+    }
 }
 
 static void toggle_columns(terminal_t *term)
@@ -335,7 +338,7 @@ static void paint(terminal_t *term, uint32_t now)
 static int start_shell(terminal_t *term)
 {
     char path[DMTTY_MAX_PATH_LEN + 1];
-    int result = dmtty_pty_path(term->tty, path, sizeof(path));
+    int result = Dmod_Ioctl(term->tty, dmtty_ioctl_cmd_get_pty_path, path);
     if (result != 0)
         return result;
     Dmod_StreamRedirection_t redirects[] = {
@@ -347,7 +350,6 @@ static int start_shell(terminal_t *term)
     if (result <= 0)
         return result ? result : -ENOSYS;
     term->pid = result;
-    term->started = true;
     (void)libdmview_prop_set_string(term->claim, "status", SHELL);
     return 0;
 }
@@ -355,7 +357,8 @@ static int start_shell(terminal_t *term)
 static void close_session(terminal_t *term)
 {
     keyboard(term, false);
-    dmtty_pty_close(term->tty);
+    if (term->tty != NULL)
+        Dmod_FileClose(term->tty);
     term->tty = NULL;
     if (term->pid > 0)
     {
@@ -384,27 +387,16 @@ static void failure(terminal_t *term, const char *message, int result)
 static void tick(terminal_t *term)
 {
     uint32_t now = dmosi_get_tick_count();
-    if (term->tty != NULL && !term->started)
-    {
-        int result = start_shell(term);
-        if (result == -EAGAIN)
-        {
-            if (now - term->opened > 3000)
-                failure(term, "TTY not ready", result);
-        }
-        else if (result != 0)
-            failure(term, "Cannot start dmell", result);
-    }
-    if (term->started && term->tty != NULL)
+    if (term->tty != NULL)
     {
         uint8_t output[256];
-        int count = 0;
+        size_t count = 0;
         for (unsigned i = 0; i < 8; ++i)
         {
-            count = dmtty_pty_read(term->tty, output, sizeof(output));
-            if (count <= 0)
+            count = Dmod_FileRead(output, 1, sizeof(output), term->tty);
+            if (count == 0)
                 break;
-            for (int j = 0; j < count; ++j)
+            for (size_t j = 0; j < count; ++j)
             {
                 char reply[24];
                 size_t size = vt100_feed(&term->vt, output[j], reply);
@@ -412,10 +404,12 @@ static void tick(terminal_t *term)
                     append_input(term, reply, size);
             }
         }
-        if (term->input_size && dmtty_pty_write(term->tty, term->input, term->input_size) == 0)
+        if (term->input_size != 0)
         {
-            term->input_size = 0;
-            if (term->input_full)
+            size_t written = Dmod_FileWrite(term->input, 1, term->input_size, term->tty);
+            term->input_size -= written;
+            memmove(term->input, term->input + written, term->input_size);
+            if (term->input_size == 0 && term->input_full)
             {
                 term->input_full = false;
                 (void)libdmview_prop_set_string(term->claim, "status", SHELL);
@@ -477,11 +471,12 @@ int main(int argc, char **argv)
     DMOD_LOG_INFO("terminal: using display rent %s (%ux%u)\n", display, (unsigned)width, (unsigned)height);
     vt100_init(&term->vt, TERMINAL_STANDARD_COLS, VT_ROWS);
     term->blink = true;
-    term->opened = term->blink_at = dmosi_get_tick_count();
-    result = dmtty_pty_create(&term->tty);
+    term->blink_at = dmosi_get_tick_count();
+    term->tty = Dmod_FileOpen(DMTTY_PTMX_PATH, "r+");
     resize(term, width, height);
+    result = term->tty != NULL ? start_shell(term) : -ENODEV;
     if (result != 0)
-        failure(term, "Cannot open TTY", result);
+        failure(term, "Cannot start dmell", result);
     else
         keyboard(term, true);
     libdmview_event_t event;
