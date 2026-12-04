@@ -1,12 +1,156 @@
 #define DMOD_ENABLE_REGISTRATION ON
 #include "dmod_test.h"
+#include "vt100.h"
+#include <string.h>
 
-/* Optional lifecycle hooks */
-// void dmod_test_setup(void)    { /* reset state */ }
-// void dmod_test_teardown(void) { /* cleanup    */ }
+static vt100_t vt;
 
-DMOD_TEST_STEP(example)
+static size_t feed(const char *text, char reply[24])
 {
-    /* Replace with real assertions once the module has behavior to test. */
-    DMOD_TEST_EXPECT_TRUE(1);
+    size_t result = 0;
+    while (*text)
+        result = vt100_feed(&vt, (uint8_t)*text++, reply);
+    return result;
+}
+
+DMOD_TEST_STEP(cursor_erase_and_wrap)
+{
+    char reply[24];
+    vt100_init(&vt, 5, 3);
+    feed("abcdeF", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][0].glyph, 'F');
+    feed("\033[1;3H\033[1D \033[1D", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].glyph, ' ');
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][2].glyph, 'c');
+    DMOD_TEST_EXPECT_EQ(vt.cursor.x, 1);
+    feed("\033[K", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][4].glyph, ' ');
+    feed("\033[?7l\033[1;5Hxy", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][4].glyph, 'y');
+    DMOD_TEST_EXPECT_EQ(vt.cursor.y, 0);
+}
+
+DMOD_TEST_STEP(scrolling_origin_and_resize)
+{
+    char reply[24];
+    vt100_init(&vt, 10, 4);
+    feed("header\r\nold\r\nnew\r\nfooter", reply);
+    feed("\033[2;3r\033[?6h\033[2;1H\nlast", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].glyph, 'h');
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][0].glyph, 'n');
+    DMOD_TEST_EXPECT_EQ(vt.cells[2][0].glyph, 'l');
+    DMOD_TEST_EXPECT_EQ(vt.cells[3][0].glyph, 'f');
+    vt100_resize(&vt, 8, 2);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][0].glyph, 'l');
+    DMOD_TEST_EXPECT_EQ(vt.rows, 2);
+    vt100_init(&vt, VT_COLS, VT_ROWS);
+    feed("\033[32S", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[VT_ROWS - 1][VT_COLS - 1].glyph, ' ');
+}
+
+DMOD_TEST_STEP(attributes_charset_and_reports)
+{
+    char reply[24];
+    vt100_init(&vt, 20, 6);
+    feed("\033[1;4;5;7mX\0337\033[0m\033[3;9H\0338\033(0lqk\033(B", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].style.attr, VT_BOLD | VT_UNDERLINE | VT_BLINK | VT_REVERSE);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].glyph, 0x250c);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][2].glyph, 0x2500);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][3].glyph, 0x2510);
+    DMOD_TEST_EXPECT_EQ(feed("\033[6n", reply), 6);
+    DMOD_TEST_EXPECT_TRUE(memcmp(reply, "\033[1;5R", 6) == 0);
+    DMOD_TEST_EXPECT_EQ(feed("\033Z", reply), 7);
+    DMOD_TEST_EXPECT_TRUE(memcmp(reply, "\033[?1;0c", 7) == 0);
+    feed("\033[?1h\033=", reply);
+    DMOD_TEST_EXPECT_TRUE(vt.application_cursor && vt.application_keypad);
+    feed("\033[4;1H\tX", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[3][8].glyph, 'X');
+}
+
+DMOD_TEST_STEP(byte_stream_boundaries)
+{
+    char reply[24];
+    vt100_init(&vt, 20, 6);
+    feed("A\033]ignored", reply);
+    feed("\033\\B\xc4", reply);
+    feed("\x85", reply);
+    feed("\033[12\030C", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].glyph, 'A');
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].glyph, 'B');
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][2].glyph, 0x105);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][3].glyph, 'C');
+}
+
+DMOD_TEST_STEP(ansi_colors_and_vt100_cursor)
+{
+    char reply[24];
+    vt100_init(&vt, 20, 6);
+    feed("\033[35;1mH\033[37;1m@\033[34;1m/\033[0m> ", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].style.fg, 6);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].style.attr, VT_BOLD);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].style.fg, 8);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][2].style.fg, 5);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][3].style.fg, VT_DEFAULT);
+    feed("\033[2;3H\033[91;104;7mX\0337\033[0m\033[1;1H\0338Y", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][3].glyph, 'Y');
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][3].style.fg, 10);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][3].style.bg, 13);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][3].style.attr, VT_REVERSE);
+    feed("\033[39mZ\033[49;27mN", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][4].style.fg, VT_DEFAULT);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][4].style.bg, 13);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][5].style.attr, 0);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][5].style.bg, VT_DEFAULT);
+    DMOD_TEST_EXPECT_EQ(feed("\033[6n", reply), 6);
+    DMOD_TEST_EXPECT_TRUE(memcmp(reply, "\033[2;7R", 6) == 0);
+}
+
+DMOD_TEST_STEP(extended_colors_and_edits)
+{
+    char reply[24];
+    vt100_init(&vt, 10, 4);
+    feed("\033[38;5;196;48;2;0;0;255;4mAB", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].style.fg, 2);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].style.bg, 5);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].style.attr, VT_UNDERLINE);
+    feed("\033[1;2H\033[@", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].glyph, ' ');
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].style.bg, 5);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][2].glyph, 'B');
+    feed("\033[P", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].glyph, 'B');
+    feed("\033[X", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].glyph, ' ');
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].style.bg, 5);
+    feed("\033[38;2;31mC", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][1].style.fg, 2);
+    feed("\033[4;1H\033[44m\n", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[3][0].glyph, ' ');
+    DMOD_TEST_EXPECT_EQ(vt.cells[3][0].style.bg, 5);
+}
+
+DMOD_TEST_STEP(switch_to_80_columns)
+{
+    char reply[24];
+    vt100_init(&vt, TERMINAL_STANDARD_COLS, 4);
+    feed("prompt", reply);
+    vt100_resize(&vt, VT_COLS, 4);
+    DMOD_TEST_EXPECT_EQ(vt.cols, 80);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][5].glyph, 't');
+    feed("\033[1;64H\tA\tB", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][64].glyph, 'A');
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][72].glyph, 'B');
+    feed("\033[2;80HXZ", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][79].glyph, 'X');
+    DMOD_TEST_EXPECT_EQ(vt.cells[2][0].glyph, 'Z');
+    feed("\033[4;76H\033H\033[4;73H\tC", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[3][75].glyph, 'C');
+    feed("\033[4;76H\033[g\033[4;73H\tD", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[3][79].glyph, 'D');
+    vt100_resize(&vt, TERMINAL_STANDARD_COLS, 4);
+    DMOD_TEST_EXPECT_EQ(vt.cols, 54);
+    DMOD_TEST_EXPECT_EQ(vt.cursor.x, 53);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][5].glyph, 't');
+    vt100_resize(&vt, VT_COLS, 4);
+    DMOD_TEST_EXPECT_EQ(vt.cells[1][79].glyph, ' ');
 }

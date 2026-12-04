@@ -1,0 +1,62 @@
+; Native DMView layout for the fixed-width terminal screen.
+.view terminal
+.size 480, 800
+.entry draw
+.font mono, "terminal-mono-13"
+.font compact_mono, "terminal-mono-10"
+.prop $status, str[64], "Starting dmell", "status"
+.prop $ctrl, int, 0, "ctrl"
+.prop $keyboard, int, 0, "keyboard"
+.prop $compact, int, 0, "compact"
+.var $columns_label, str[3], "54"
+.var $cell_width, int, @TERMINAL_STANDARD_CELL_WIDTH@
+.var $line_left, int, @TERMINAL_STANDARD_PADDING@
+.var $line_width, int, @TERMINAL_STANDARD_WIDTH@
+.var $key_width, int, 53
+.var $key_x, int, 0
+.var $bg_pack, int, 0
+.var $bg_color, int, 0
+.var $bg_x, int, 0
+@TERMINAL_PROPERTIES@
+draw:
+        FILL  @TERMINAL_BACKGROUND@
+        TEXT  8, 3, $view.w, 16, $status, mono, #96AA9F, LEFT|TOP
+        SET   $key_width, $view.w
+        DIV   $key_width, 9
+        SET   $columns_label, "@TERMINAL_STANDARD_COLS@"
+        JEQ   $compact, 0, .keys
+        SET   $columns_label, "@TERMINAL_COMPACT_COLS@"
+.keys:
+        SET   $key_x, 0
+@TERMINAL_KEYS@
+@TERMINAL_ROWS@
+        RET
+
+; Opaque rows can redraw independently of the view entry point.
+grid_geometry:
+        JNE $compact, 0, .compact
+        SET $cell_width, @TERMINAL_STANDARD_CELL_WIDTH@
+        SET $line_left, @TERMINAL_STANDARD_PADDING@
+        SET $line_width, @TERMINAL_STANDARD_WIDTH@
+        RET
+.compact:
+        SET $cell_width, @TERMINAL_COMPACT_CELL_WIDTH@
+        SET $line_left, 0
+        SET $line_width, @TERMINAL_COMPACT_WIDTH@
+        RET
+
+; Unpack the low base-19 digit first, for the leftmost cell of the group.
+background_group:
+        MUL $bg_x, $cell_width
+        ADD $bg_x, $line_left
+.loop:
+        SET $bg_color, $bg_pack
+        MOD $bg_color, 19
+        DIV $bg_pack, 19
+@TERMINAL_BACKGROUND_COLORS@
+.next:
+        ADD $bg_x, $cell_width
+        JNE $bg_pack, 0, .loop
+        RET
+
+@TERMINAL_KEY_HANDLERS@

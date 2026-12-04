@@ -1,120 +1,57 @@
-# terminal
+# Terminal for dmodOS
 
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/choco-technologies/terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/choco-technologies/terminal/actions/workflows/ci.yml)
+Terminal opens a local `dmell` session on its own pseudoterminal. PhoneUI
+discovers it by its launcher icon and passes it a display rent. Terminal opens
+the `ptmx` path announced by devfs, obtains the slave path through an ioctl and
+connects dmell's input, output, errors and logs to that path. Terminal reads and writes the master
+handle and sets the grid size through an ioctl.
 
-terminal DMOD application module.
+## Keys
 
-## Description
+Type via PhoneUI's on-screen keyboard or a physical keyboard. **Kbd** toggles
+the on-screen keyboard. **Tab** sends completion, and the arrows send cursor
+sequences. Tap **Ctrl** and then one character to send a control byte, or use
+the physical Ctrl key. Applications running in the TTY interpret those
+control bytes. PhoneUI owns the physical Escape key as its back shortcut.
+The **Esc** button sends Escape to the terminal session. Tap the **54** or
+**80** button to switch between the standard and compact grids. On Elecrow
+both modes reach the indicated width. Narrower displays use the number of
+columns that fit. New sessions start in standard mode.
 
-TODO: describe what this module does.
+## Build and install
 
-## Building
+Use the `dmtty` package with the PTY API (1.5 or later) and firmware that
+initializes `dmtty` and includes `dmell`. During development, pass
+`-DDMOD_DMM_URL=/path/to/modules.dmm` with a manifest that includes the
+locally built `dmtty` package for the selected architecture.
 
-### Using CMake
-
-```bash
-mkdir -p build
-cd build
-cmake ..
-cmake --build .
+```sh
+cmake -S . -B build -DDMOD_TOOLS_NAME=arch/xtensa/esp32s3
+cmake --build build
 ```
 
-CMake automatically uses an installed `dmod-dev` SDK. Without an SDK it fetches
-dmod's `develop` branch from GitHub. With the SDK installed, a self-contained
-module builds without a DMOD checkout or network access.
+Include the `terminal` package in the dmod-boot external module list. It
+installs the executable, launcher icon, view and monospace font. PhoneUI
+launches it with `--display <display/rent>`. A valid rent is required. The
+optional `--view <path>` selects the view shown within that rent. Closing
+it hangs up the TTY and disposes of the shell.
 
-Pass `-DDMOD_DIR=/path/to/local/dmod` to select a local checkout, even when the
-SDK is installed. The checkout needs its submodules: use `git clone --recursive`
-or run `git submodule update --init --recursive` in an existing checkout.
-To force the GitHub source build while an SDK is installed, pass
-`-DDMOD_USE_INSTALLED_SDK=OFF`. Use separate build directories when switching
-between source and installed SDK builds.
+## Emulation
 
-For an SDK in a custom prefix, pass `-DCMAKE_PREFIX_PATH=/path/to/prefix`.
-Existing `DMOD_TOOLS_NAME` profiles also work with the SDK, for example
-`-DDMOD_TOOLS_NAME=arch/armv7/cortex-m7` with the corresponding compiler
-installed.
+The emulator handles VT100 cursor movement and save/restore, erase, scroll
+regions and origin mode, tabs, wrapping, DEC line graphics and character sets,
+bold, underline, blink, reverse video, numeric keypad and cursor modes,
+device attributes and cursor/status reports. The character grid resizes with
+the PhoneUI rent. The font includes printable ASCII, Latin characters and
+DEC line graphics.
 
-### Using Make
+ANSI SGR supports the 16 standard foreground and background colors, including
+the bright variants. Indexed and RGB color sequences are mapped to the
+nearest color in that palette. Erased cells keep the active background.
 
-```bash
-make DMOD_MODE=DMOD_MODULE DMOD_DIR=/path/to/dmod
-```
+The first version uses a fixed-size glyph font. DEC double-width and
+double-height line commands reserve two cells per glyph with regular-height
+text. The screen does not keep a scrollback buffer.
 
-The legacy Make integration uses a source checkout. For a `dmod-dev` installation,
-use the CMake commands above.
-
-## Testing
-
-Tests are built automatically alongside the module (see `tests/`). Once built,
-run them with `ctest`:
-
-```bash
-cd build
-ctest --output-on-failure
-```
-
-`ctest` installs the test module's dependencies with `dmf-get` and then runs
-it through `dmod_loader`. To run it manually instead:
-
-```bash
-export DMOD_DMF_DIR=$(pwd)/build/dmf
-dmf-get install -d ${DMOD_DMF_DIR}/test_terminal-local.dmd -y
-dmod_loader build/dmf/test_terminal.dmf
-```
-
-## Usage
-
-<TBD>
-
-This application module can be loaded and executed using the DMOD loader:
-
-```bash
-dmod_loader /path/to/terminal.dmf
-```
-
-## API
-
-`terminal` is loaded and executed through the DMOD loader - it does not
-expose a callable module API of its own. See
-[docs/api-reference.md](docs/api-reference.md) for its command-line
-arguments and exit codes.
-
-## Documentation
-
-See the `docs/` directory:
-
-- **[api-reference.md](docs/api-reference.md)** - Command-line usage
-
-View documentation using `dmf-man terminal`.
-
-## Project Structure
-
-```
-terminal/
-├── docs/              # Documentation (markdown format)
-├── src/
-│   └── terminal.c
-├── tests/
-│   ├── CMakeLists.txt
-│   └── terminal_test.c
-├── CMakeLists.txt
-├── Makefile
-├── terminal.dmr
-└── manifest.dmm
-```
-
-## Author
-
-Patryk Kubiak
-
-## License
-
-MIT
-
-## Graphical interface
-
-An application of the launcher: a page (`views/terminal.html`), an icon (`icons/`) and a `main()` that claims the display or the rent
-that the launcher gives it. dmod converts the page into a view and the icon into an image at build time - see
-[docs/gui.md](docs/gui.md).
+Run native tests with `ctest --test-dir build --output-on-failure` after
+configuring the x86-64 build.
