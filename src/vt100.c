@@ -1,4 +1,5 @@
 #include "vt100.h"
+#include "terminal_palette.h"
 #include <string.h>
 
 enum state { GROUND, ESCAPE, CSI, CHARSET, LINE_SIZE, IGNORE_STRING, STRING_ESCAPE };
@@ -7,11 +8,19 @@ static unsigned min(unsigned a, unsigned b) { return a < b ? a : b; }
 
 static void mark(vt100_t *vt, unsigned row) { vt->dirty |= UINT32_C(1) << row; }
 
-static void blank(vt100_t *vt, unsigned row, unsigned start, unsigned end)
+static void blank(vt100_t *vt, unsigned row, unsigned start, unsigned end, vt_style_t style)
 {
     for (unsigned x = start; x < end; ++x)
-        vt->cells[row][x] = (vt_cell_t){' ', 0};
+        vt->cells[row][x] = (vt_cell_t){' ', style};
     mark(vt, row);
+}
+
+/* Erased cells keep the effective background, including SGR reverse video. */
+static vt_style_t erase_style(const vt100_t *vt)
+{
+    vt_style_t style = vt->cursor.style;
+    style.attr &= VT_REVERSE | VT_BOLD;
+    return style;
 }
 
 static void scroll(vt100_t *vt, unsigned top, unsigned bottom, unsigned count, bool down)
@@ -37,7 +46,7 @@ static void scroll(vt100_t *vt, unsigned top, unsigned bottom, unsigned count, b
     unsigned first = down ? top : bottom + 1 - count;
     for (unsigned y = first; y < first + count; ++y)
     {
-        blank(vt, y, 0, VT_COLS);
+        blank(vt, y, 0, VT_COLS, erase_style(vt));
         vt->line_attributes[y] = 0;
     }
     for (unsigned y = top; y <= bottom; ++y)
@@ -81,7 +90,7 @@ void vt100_init(vt100_t *vt, unsigned cols, unsigned rows)
     vt->tabs = UINT64_C(0x0101010101010100);
     vt->wrap = vt->cursor_visible = true;
     for (unsigned y = 0; y < VT_ROWS; ++y)
-        blank(vt, y, 0, VT_COLS);
+        blank(vt, y, 0, VT_COLS, (vt_style_t){0});
 }
 
 void vt100_resize(vt100_t *vt, unsigned cols, unsigned rows)
@@ -98,12 +107,12 @@ void vt100_resize(vt100_t *vt, unsigned cols, unsigned rows)
     }
     for (unsigned y = rows; y < VT_ROWS; ++y)
     {
-        blank(vt, y, 0, VT_COLS);
+        blank(vt, y, 0, VT_COLS, (vt_style_t){0});
         vt->line_attributes[y] = 0;
     }
     if (cols < vt->cols)
         for (unsigned y = 0; y < rows; ++y)
-            blank(vt, y, cols, VT_COLS);
+            blank(vt, y, cols, VT_COLS, (vt_style_t){0});
     vt->rows = rows;
     vt->cols = cols;
     vt->top = 0;
@@ -138,7 +147,7 @@ static void put(vt100_t *vt, uint32_t glyph)
         glyph = graphics((uint8_t)glyph);
     else if (charset == 2 && glyph == '#')
         glyph = 0xa3;
-    vt->cells[y][x] = (vt_cell_t){glyph <= UINT16_MAX ? (uint16_t)glyph : '?', vt->cursor.attr};
+    vt->cells[y][x] = (vt_cell_t){glyph <= UINT16_MAX ? (uint16_t)glyph : '?', vt->cursor.style};
     mark(vt, y);
     vt->cursor.wrap_pending = x + 1 == cols;
     if (!vt->cursor.wrap_pending)
@@ -171,36 +180,122 @@ static unsigned param(vt100_t *vt, unsigned i, unsigned fallback)
 static void erase(vt100_t *vt, bool display, unsigned mode)
 {
     unsigned x = vt->cursor.x, y = vt->cursor.y;
+    vt_style_t style = erase_style(vt);
     if (mode > 2)
         return;
     if (!display)
     {
-        blank(vt, y, mode == 0 ? x : 0, mode == 1 ? x + 1 : VT_COLS);
+        blank(vt, y, mode == 0 ? x : 0, mode == 1 ? x + 1 : VT_COLS, style);
         return;
     }
     if (mode != 0)
         for (unsigned row = 0; row < y; ++row)
-            blank(vt, row, 0, VT_COLS);
+            blank(vt, row, 0, VT_COLS, style);
     if (mode != 1)
         for (unsigned row = y + 1; row < vt->rows; ++row)
-            blank(vt, row, 0, VT_COLS);
-    blank(vt, y, mode == 0 ? x : 0, mode == 1 ? x + 1 : VT_COLS);
+            blank(vt, row, 0, VT_COLS, style);
+    blank(vt, y, mode == 0 ? x : 0, mode == 1 ? x + 1 : VT_COLS, style);
 }
 
-static void rendition(vt100_t *vt, unsigned value)
+static uint8_t nearest_color(unsigned red, unsigned green, unsigned blue)
 {
-    switch (value)
+    unsigned best = UINT32_MAX;
+    uint8_t color = VT_BLACK;
+    for (unsigned i = VT_BLACK; i <= VT_BRIGHT_WHITE; ++i)
     {
-        case 0: vt->cursor.attr = 0; break;
-        case 1: vt->cursor.attr |= VT_BOLD; break;
-        case 4: vt->cursor.attr |= VT_UNDERLINE; break;
-        case 5: vt->cursor.attr |= VT_BLINK; break;
-        case 7: vt->cursor.attr |= VT_REVERSE; break;
-        case 22: vt->cursor.attr &= ~VT_BOLD; break;
-        case 24: vt->cursor.attr &= ~VT_UNDERLINE; break;
-        case 25: vt->cursor.attr &= ~VT_BLINK; break;
-        case 27: vt->cursor.attr &= ~VT_REVERSE; break;
+        unsigned rgb = ansi_palette[i - VT_BLACK];
+        int dr = (int)red - (int)(rgb >> 16);
+        int dg = (int)green - (int)((rgb >> 8) & 255);
+        int db = (int)blue - (int)(rgb & 255);
+        unsigned distance = (unsigned)(dr * dr + dg * dg + db * db);
+        if (distance < best)
+        {
+            best = distance;
+            color = i;
+        }
     }
+    return color;
+}
+
+static uint8_t indexed_color(unsigned index)
+{
+    if (index < 16)
+        return VT_BLACK + index;
+    if (index < 232)
+    {
+        static const uint8_t levels[] = {0, 95, 135, 175, 215, 255};
+        index -= 16;
+        return nearest_color(levels[index / 36], levels[index / 6 % 6], levels[index % 6]);
+    }
+    unsigned gray = 8 + (index - 232) * 10;
+    return nearest_color(gray, gray, gray);
+}
+
+static void rendition(vt100_t *vt)
+{
+    vt_style_t *style = &vt->cursor.style;
+    for (unsigned i = 0; i < vt->params_count; ++i)
+    {
+        unsigned value = vt->params[i];
+        if (value == 38 || value == 48)
+        {
+            uint8_t *color = value == 38 ? &style->fg : &style->bg;
+            if (++i == vt->params_count)
+                break;
+            unsigned format = vt->params[i];
+            unsigned count = format == 5 ? 1 : format == 2 ? 3 : 0;
+            if (count == 0 || count >= vt->params_count - i)
+                break;
+            const unsigned *components = vt->params + i + 1;
+            if (format == 5 && components[0] <= 255)
+                *color = indexed_color(components[0]);
+            else if (format == 2 && components[0] <= 255 && components[1] <= 255 && components[2] <= 255)
+                *color = nearest_color(components[0], components[1], components[2]);
+            i += count;
+            continue;
+        }
+        if (value >= 30 && value <= 37)
+            style->fg = VT_BLACK + value - 30;
+        else if (value >= 40 && value <= 47)
+            style->bg = VT_BLACK + value - 40;
+        else if (value >= 90 && value <= 97)
+            style->fg = VT_BRIGHT_BLACK + value - 90;
+        else if (value >= 100 && value <= 107)
+            style->bg = VT_BRIGHT_BLACK + value - 100;
+        else
+            switch (value)
+            {
+                case 0: *style = (vt_style_t){0}; break;
+                case 1: style->attr |= VT_BOLD; break;
+                case 4: style->attr |= VT_UNDERLINE; break;
+                case 5: style->attr |= VT_BLINK; break;
+                case 7: style->attr |= VT_REVERSE; break;
+                case 22: style->attr &= ~VT_BOLD; break;
+                case 24: style->attr &= ~VT_UNDERLINE; break;
+                case 25: style->attr &= ~VT_BLINK; break;
+                case 27: style->attr &= ~VT_REVERSE; break;
+                case 39: style->fg = VT_DEFAULT; break;
+                case 49: style->bg = VT_DEFAULT; break;
+            }
+    }
+}
+
+static void edit_characters(vt100_t *vt, uint8_t command, unsigned count)
+{
+    unsigned x = vt->cursor.x, y = vt->cursor.y, cols = line_cols(vt);
+    vt_cell_t *line = vt->cells[y];
+    count = min(count, cols - x);
+    unsigned end = x + count;
+    if (command == '@')
+        memmove(line + end, line + x, (cols - end) * sizeof(*line));
+    else if (command == 'P')
+    {
+        memmove(line + x, line + end, (cols - end) * sizeof(*line));
+        x = cols - count;
+        end = cols;
+    }
+    blank(vt, y, x, end, erase_style(vt));
+    vt->cursor.wrap_pending = false;
 }
 
 static void mode(vt100_t *vt, unsigned value, bool on)
@@ -275,6 +370,7 @@ static size_t csi(vt100_t *vt, uint8_t final, char *reply)
         case 'f': move(vt, param(vt, 1, 1) - 1, vt->origin ? min(vt->top + n - 1, vt->bottom) : n - 1); break;
         case 'J': erase(vt, true, vt->params[0]); break;
         case 'K': erase(vt, false, vt->params[0]); break;
+        case '@': case 'P': case 'X': edit_characters(vt, final, n); break;
         case 'L': if (y >= vt->top && y <= vt->bottom) scroll(vt, y, vt->bottom, n, true); break;
         case 'M': if (y >= vt->top && y <= vt->bottom) scroll(vt, y, vt->bottom, n, false); break;
         case 'S': scroll(vt, vt->top, vt->bottom, n, false); break;
@@ -284,7 +380,7 @@ static size_t csi(vt100_t *vt, uint8_t final, char *reply)
             else if (vt->params[0] == 3) vt->tabs = 0;
             break;
         case 'm':
-            for (unsigned i = 0; i < vt->params_count; ++i) rendition(vt, vt->params[i]);
+            rendition(vt);
             break;
         case 'h':
         case 'l':
@@ -414,7 +510,7 @@ size_t vt100_feed(vt100_t *vt, uint8_t byte, char reply[24])
             {
                 for (unsigned y = 0; y < vt->rows; ++y)
                     for (unsigned x = 0; x < vt->cols; ++x)
-                        vt->cells[y][x] = (vt_cell_t){'E', 0};
+                        vt->cells[y][x] = (vt_cell_t){.glyph = 'E'};
                 vt->dirty = UINT32_MAX;
             }
             vt->state = GROUND;
@@ -422,8 +518,13 @@ size_t vt100_feed(vt100_t *vt, uint8_t byte, char reply[24])
         case CSI:
             if (byte == '?' && vt->params_count == 1 && vt->params[0] == 0)
                 vt->private_mode = byte;
-            else if (byte == ';' && vt->params_count < 8)
-                ++vt->params_count;
+            else if (byte == ';')
+            {
+                if (vt->params_count < sizeof(vt->params) / sizeof(vt->params[0]))
+                    ++vt->params_count;
+                else
+                    vt->private_mode = 0xff;
+            }
             else if (byte >= '0' && byte <= '9')
             {
                 unsigned *p = &vt->params[vt->params_count - 1];

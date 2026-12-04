@@ -15,7 +15,11 @@
 #define COLUMN_PX 8
 #define CONTENT_TOP 50
 #define PADDING 8
-#define LAYERS 5
+#define COLOR_DEFAULT_FG (VT_BRIGHT_WHITE + 1)
+#define COLOR_BOLD_FG (VT_BRIGHT_WHITE + 2)
+#define COLOR_COUNT (COLOR_BOLD_FG + 1)
+#define BACKGROUND_GROUP_SIZE 6
+#define BACKGROUND_GROUPS ((VT_COLS + BACKGROUND_GROUP_SIZE - 1) / BACKGROUND_GROUP_SIZE)
 
 /* The dmview "mods" event uses libinput's modifier bits. */
 #define MOD_SHIFT 1u
@@ -32,7 +36,9 @@ typedef struct {
     uint8_t input[256];
     size_t input_size;
     vt100_t vt;
-    char painted[VT_ROWS][LAYERS][VT_COLS * 3 + 1];
+    uint32_t foregrounds[VT_ROWS];
+    int32_t backgrounds[VT_ROWS][BACKGROUND_GROUPS];
+    bool underlined[VT_ROWS];
 } terminal_t;
 
 static void append_input(terminal_t *term, const void *bytes, size_t count)
@@ -187,53 +193,104 @@ static uint16_t display_glyph(uint16_t glyph)
     return '?';
 }
 
-/* Five text layers share the fixed mono grid: normal, bold, inverse fill,
- * inverse text and underline. */
+typedef struct {
+    uint16_t glyph;
+    uint8_t fg, bg;
+    bool underline;
+} paint_cell_t;
+
+static paint_cell_t paint_cell(const terminal_t *term, unsigned row, unsigned col, unsigned scale)
+{
+    const vt100_t *vt = &term->vt;
+    const vt_cell_t *cell = &vt->cells[row][col / scale];
+    vt_style_t style = cell->style;
+    bool bold = (style.attr & VT_BOLD) != 0;
+    unsigned fg = style.fg;
+    if (fg == VT_DEFAULT)
+        fg = bold ? COLOR_BOLD_FG : COLOR_DEFAULT_FG;
+    else if (bold && fg < VT_BRIGHT_BLACK)
+        fg += VT_BRIGHT_BLACK - VT_BLACK;
+    unsigned bg = style.bg;
+    bool cursor = vt->cursor_visible && term->blink && row == vt->cursor.y && col / scale == vt->cursor.x;
+    bool reverse = ((style.attr & VT_REVERSE) != 0) ^ vt->reverse ^ cursor;
+    bool visible = col % scale == 0 && (!(style.attr & VT_BLINK) || term->blink);
+    return (paint_cell_t){
+        .glyph = visible ? display_glyph(cell->glyph) : ' ',
+        .fg = reverse ? bg : fg,
+        .bg = reverse ? fg : bg,
+        .underline = visible && (style.attr & VT_UNDERLINE)
+    };
+}
+
+static void paint_layer(terminal_t *term, const paint_cell_t *cells, unsigned cols,
+                        unsigned row, int color)
+{
+    char text[VT_COLS * 3 + 1], prop[16];
+    unsigned length = 0, visible = 0;
+    for (unsigned col = 0; col < cols; ++col)
+    {
+        const paint_cell_t *cell = &cells[col];
+        uint16_t glyph = ' ';
+        if (color < 0 && cell->underline)
+            glyph = '_';
+        else if (color == cell->fg)
+            glyph = cell->glyph;
+        length += vt100_utf8(glyph, text + length);
+        if (glyph != ' ')
+            visible = length;
+    }
+    text[visible] = '\0';
+    if (color < 0)
+        Dmod_SnPrintf(prop, sizeof(prop), "ul%u.0", row);
+    else
+        Dmod_SnPrintf(prop, sizeof(prop), "fg%u.%u", row, (unsigned)color);
+    (void)libdmview_prop_set_string(term->claim, prop, text);
+}
+
+static void paint_background(terminal_t *term, const paint_cell_t *cells, unsigned cols, unsigned row)
+{
+    for (unsigned group = 0; group < BACKGROUND_GROUPS; ++group)
+    {
+        int32_t packed = 0;
+        unsigned first = group * BACKGROUND_GROUP_SIZE;
+        for (unsigned col = first + BACKGROUND_GROUP_SIZE; col-- > first;)
+            packed = packed * COLOR_COUNT + (col < cols ? cells[col].bg : VT_DEFAULT);
+        if (term->backgrounds[row][group] != packed)
+        {
+            char prop[16];
+            Dmod_SnPrintf(prop, sizeof(prop), "bg%u.%u", row, group);
+            (void)libdmview_prop_set_int(term->claim, prop, packed);
+            term->backgrounds[row][group] = packed;
+        }
+    }
+}
+
+/* Only send layers in use or layers that have just become empty. DMView
+ * compares property values and invalidates the corresponding row box. */
 static void paint_row(terminal_t *term, unsigned row)
 {
-    char text[LAYERS][VT_COLS * 3 + 1] = {{0}};
-    unsigned length[LAYERS] = {0}, visible[LAYERS] = {0};
-    vt100_t *vt = &term->vt;
-    unsigned scale = row < vt->rows && vt->line_attributes[row] ? 2 : 1;
-    for (unsigned screen_col = 0; screen_col < VT_COLS; ++screen_col)
+    const vt100_t *vt = &term->vt;
+    unsigned cols = row < vt->rows ? vt->cols : 0;
+    unsigned scale = vt->line_attributes[row] ? 2 : 1;
+    paint_cell_t cells[VT_COLS];
+    uint32_t foregrounds = 0;
+    bool underlined = false;
+    for (unsigned col = 0; col < cols; ++col)
     {
-        unsigned col = screen_col / scale;
-        uint16_t glyphs[LAYERS] = {' ', ' ', ' ', ' ', ' '};
-        if (row < vt->rows && screen_col < vt->cols)
-        {
-            vt_cell_t cell = vt->cells[row][col];
-            bool cursor = vt->cursor_visible && term->blink && row == vt->cursor.y && col == vt->cursor.x;
-            bool reversed = ((cell.attr & VT_REVERSE) != 0) ^ vt->reverse ^ cursor;
-            uint16_t glyph = screen_col % scale || ((cell.attr & VT_BLINK) && !term->blink) ?
-                             ' ' : display_glyph(cell.glyph);
-            if (reversed)
-            {
-                glyphs[2] = 0x2588;
-                glyphs[3] = glyph;
-            }
-            else
-                glyphs[(cell.attr & VT_BOLD) ? 1 : 0] = glyph;
-            if (cell.attr & VT_UNDERLINE)
-                glyphs[4] = '_';
-        }
-        for (unsigned layer = 0; layer < LAYERS; ++layer)
-        {
-            length[layer] += vt100_utf8(glyphs[layer], text[layer] + length[layer]);
-            if (glyphs[layer] != ' ')
-                visible[layer] = length[layer];
-        }
+        paint_cell_t cell = paint_cell(term, row, col, scale);
+        cells[col] = cell;
+        if (cell.glyph != ' ')
+            foregrounds |= UINT32_C(1) << cell.fg;
+        underlined |= cell.underline;
     }
-    for (unsigned layer = 0; layer < LAYERS; ++layer)
-    {
-        text[layer][visible[layer]] = 0;
-        if (strcmp(text[layer], term->painted[row][layer]) != 0)
-        {
-            char prop[20];
-            Dmod_SnPrintf(prop, sizeof(prop), "r%u.%u", row, layer);
-            (void)libdmview_prop_set_string(term->claim, prop, text[layer]);
-            memcpy(term->painted[row][layer], text[layer], visible[layer] + 1);
-        }
-    }
+    paint_background(term, cells, cols, row);
+    for (unsigned color = VT_DEFAULT; color < COLOR_COUNT; ++color)
+        if ((foregrounds | term->foregrounds[row]) & (UINT32_C(1) << color))
+            paint_layer(term, cells, cols, row, (int)color);
+    if (underlined || term->underlined[row])
+        paint_layer(term, cells, cols, row, -1);
+    term->foregrounds[row] = foregrounds;
+    term->underlined[row] = underlined;
 }
 
 static void paint(terminal_t *term, uint32_t now)
@@ -245,7 +302,7 @@ static void paint(terminal_t *term, uint32_t now)
         term->vt.dirty |= UINT32_C(1) << term->vt.cursor.y;
         for (unsigned y = 0; y < term->vt.rows; ++y)
             for (unsigned x = 0; x < term->vt.cols; ++x)
-                if (term->vt.cells[y][x].attr & VT_BLINK)
+                if (term->vt.cells[y][x].style.attr & VT_BLINK)
                 {
                     term->vt.dirty |= UINT32_C(1) << y;
                     break;

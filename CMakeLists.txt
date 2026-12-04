@@ -84,6 +84,8 @@ dmod_add_executable(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
 )
 
 
+target_include_directories(${DMOD_MODULE_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 # libdmview: the display (or the rent of it) claimed, the channel of the claim (dmdrvi: its types). dmosi: the waits.
 dmod_link_modules(${DMOD_MODULE_NAME}
     dmdrvi@>=2.5

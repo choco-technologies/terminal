@@ -35,10 +35,14 @@ it hangs up the TTY and disposes of the shell.
 
 The emulator handles VT100 cursor movement and save/restore, erase, scroll
 regions and origin mode, tabs, wrapping, DEC line graphics and character sets,
-monochrome bold/underline/blink/reverse, numeric keypad and cursor modes,
+bold, underline, blink, reverse video, numeric keypad and cursor modes,
 device attributes and cursor/status reports. The character grid resizes with
 the PhoneUI rent. The font includes printable ASCII, Latin characters and
 DEC line graphics.
+
+ANSI SGR supports the 16 standard foreground and background colors, including
+the bright variants. Indexed and RGB color sequences are mapped to the
+nearest color in that palette. Erased cells keep the active background.
 
 The first version uses a fixed-size glyph font. DEC double-width and
 double-height line commands reserve two cells per glyph with regular-height

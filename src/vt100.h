@@ -10,14 +10,21 @@
 
 enum vt_attr { VT_BOLD = 1, VT_UNDERLINE = 2, VT_BLINK = 4, VT_REVERSE = 8 };
 
+enum vt_color { VT_DEFAULT = 0, VT_BLACK = 1, VT_BRIGHT_BLACK = 9, VT_BRIGHT_WHITE = 16 };
+
+typedef struct {
+    uint8_t attr, fg, bg;
+} vt_style_t;
+
 typedef struct {
     uint16_t glyph;
-    uint8_t attr;
+    vt_style_t style;
 } vt_cell_t;
 
 typedef struct {
     unsigned x, y;
-    uint8_t attr, charset;
+    vt_style_t style;
+    uint8_t charset;
     uint8_t graphic_sets[2];
     bool origin, wrap_pending;
 } vt_cursor_t;
@@ -30,7 +37,7 @@ typedef struct {
     uint32_t dirty;
     bool wrap, origin, insert, newline, reverse, cursor_visible, application_cursor, application_keypad;
     uint8_t state, private_mode, params_count, charset_target, utf_left, line_attributes[VT_ROWS];
-    unsigned params[8];
+    unsigned params[16];
     uint32_t utf_value, utf_min;
 } vt100_t;
 

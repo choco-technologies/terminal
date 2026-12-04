@@ -13,7 +13,7 @@ dmod_add_test(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
     terminal_test.c
     ../src/vt100.c
 )
-target_include_directories(test_terminal PRIVATE ../src)
+target_include_directories(test_terminal PRIVATE ../src "${PROJECT_BINARY_DIR}")
 
 # These tests only need the DMOD loader and the module under test.
 find_program(DMOD_LOADER_EXECUTABLE dmod_loader HINTS ${DMOD_TOOLS_BIN_DIR} PATHS ENV PATH)
