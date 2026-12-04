@@ -32,6 +32,7 @@ inc=./include => ${destination}/${module}/include [origin=${repo_dir}/include] [
 # === License ===
 # License file
 license=./LICENSE => ${destination}/${module}/LICENSE [origin=${repo_dir}/LICENSE]
+license=./LICENSE-DejaVu.txt => ${destination}/${module}/LICENSE-DejaVu.txt [origin=${repo_dir}/views/assets/LICENSE-DejaVu.txt]
 
 # Adding itself
 dmr=./${module}.dmr => ${destination}/${module}/${module}.dmr [origin=${repo_dir}/${module}.dmr]

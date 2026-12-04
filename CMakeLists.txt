@@ -55,7 +55,7 @@ set(DMOD_MODULE_NAME        terminal)
 set(DMOD_AUTHOR_NAME        "Patryk Kubiak")
 
 # Stack size for the module (should be integer)
-set(DMOD_STACK_SIZE         4096)
+set(DMOD_STACK_SIZE         6144)
 
 # Priority for the thread of the module (should be integer)
 set(DMOD_PRIORITY           0)
@@ -66,10 +66,7 @@ set(DMOD_DMR_PATH           ${CMAKE_CURRENT_SOURCE_DIR}/terminal.dmr)
 # List of MAL interfaces implemented by this module (leave empty if none)
 set(DMOD_MAL_IMPLS          )
 
-# The page (views/terminal.html, with views/terminal.html.ini for the options of its conversion) becomes a view with the fonts and
-# images it draws: dmod converts it at build time (see "Pages" in dmod's scripts/CMakeLists.txt). The page of a kind of screen is in a
-# directory named after the screen and ending in its size, e.g. views/epaper-240x320/, with set(DMOD_ASSETS_SCREENS epaper-240x320).
-set(DMOD_ASSETS_PATHS       ${CMAKE_CURRENT_SOURCE_DIR}/views)
+include(views/terminal-view.cmake)
 
 # The icon of the application in the launcher: icons/icon.svg (the default one), icons/<screen>/icon.svg for a kind of screen
 set(DMOD_ICON_PATH          ${CMAKE_CURRENT_SOURCE_DIR}/icons)
@@ -83,6 +80,7 @@ set(DMOD_ICON_PATH          ${CMAKE_CURRENT_SOURCE_DIR}/icons)
 dmod_add_executable(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
     # List of source files - can include C and C++ files
     src/terminal.c
+    src/vt100.c
 )
 
 
@@ -90,7 +88,8 @@ dmod_add_executable(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
 dmod_link_modules(${DMOD_MODULE_NAME}
     dmdrvi@>=2.5
     dmosi
-    libdmview@>=0.20
+    libdmview@>=0.23.3
+    dmtty@>=1.5
 )
 
 # To depend on another module's headers, use:

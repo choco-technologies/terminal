@@ -1,0 +1,23 @@
+; Native DMView layout for the fixed-width terminal screen.
+.view terminal
+.size 480, 800
+.entry draw
+.font ui, "sans-12"
+.font mono, "terminal-mono-13"
+.prop $status, str[64], "Starting dmell", "status"
+.prop $ctrl, int, 0, "ctrl"
+.prop $keyboard, int, 0, "keyboard"
+.var $key_width, int, 60
+.var $key_x, int, 0
+@TERMINAL_PROPERTIES@
+draw:
+        FILL  #10161B
+        TEXT  8, 3, $view.w, 16, $status, ui, #96AA9F, LEFT|TOP
+        SET   $key_width, $view.w
+        DIV   $key_width, 8
+        SET   $key_x, 0
+@TERMINAL_KEYS@
+@TERMINAL_ROWS@
+        RET
+
+@TERMINAL_KEY_HANDLERS@

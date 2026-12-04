@@ -35,8 +35,10 @@ jobs:
           test -f build/dmf/test_terminal.dmf
           echo "Module files present"
 
-      - name: Run tests with dmod_loader
+      - name: Verify the launcher assets
         run: |
-          export DMOD_DMF_DIR=$(pwd)/build/dmf
-          dmf-get install -d ${DMOD_DMF_DIR}/test_terminal-local.dmd -y
-          dmod_loader build/dmf/test_terminal.dmf
+          test -f build/packages/terminal/icon.dmvi
+          test -f build/packages/terminal/views/terminal.dmv
+
+      - name: Run VT100 tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error

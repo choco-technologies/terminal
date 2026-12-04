@@ -1,77 +1,411 @@
 #include "dmod.h"
+#include "dmdrvi_ioctl.h"
 #include "dmosi.h"
+#include "dmtty.h"
 #include "libdmview.h"
+#include "vt100.h"
 #include <errno.h>
 #include <string.h>
 
-/**
- * @brief terminal - an application with a graphical interface.
- *
- * Usage: terminal [--display NAME] [<view>]
- *
- * NAME is the display it takes, or the rent of one that its owner gave it (the launcher of phoneui passes it to every application it
- * starts, so the application is shown in a part of the screen); without it, the first display. The view is views/terminal.html
- * converted by dmod at build time (see CMakeLists.txt); the application sets its properties (libdmview_prop_set_*) and is told what the
- * user does by events (libdmview_wait_event): the names are the contract between the page and this file.
- * It ends when its claim is gone - the owner took the rent back.
- */
+#define EXTERNAL_VIEW "/ext/views/terminal/terminal.dmv"
+#define EMBEDDED_VIEW "/eviews/terminal/terminal.dmv"
+#define SHELL "dmell"
+#define WAIT_MS 25
+#define ROW_PX 18
+#define COLUMN_PX 8
+#define CONTENT_TOP 50
+#define PADDING 8
+#define LAYERS 5
 
-#define DEFAULT_VIEW    "/eviews/terminal/terminal.dmv"   /* dmod-boot: the views of the flash modules */
-#define WAIT_MS         100u
-#define DISPLAY_WAIT_MS 10000u
+/* The dmview "mods" event uses libinput's modifier bits. */
+#define MOD_SHIFT 1u
+#define MOD_CTRL 2u
+#define MOD_ALT 4u
 
-/* The rent or the display may be there a moment after this starts */
-static int claim_display(const char* display, const char* view, uint32_t* claim)
+typedef struct {
+    uint32_t claim;
+    dmtty_pty_t tty;
+    int pid;
+    bool started, stopped, keyboard, soft_ctrl, blink, input_full;
+    unsigned modifiers;
+    uint32_t opened, blink_at;
+    uint8_t input[256];
+    size_t input_size;
+    vt100_t vt;
+    char painted[VT_ROWS][LAYERS][VT_COLS * 3 + 1];
+} terminal_t;
+
+static void append_input(terminal_t *term, const void *bytes, size_t count)
 {
-    dmosi_semaphore_t wakeup = dmosi_semaphore_create(0, 1);
-    if (wakeup == NULL)
-        return -ENOMEM;
-    int ret = -ENODEV;
-    for (uint32_t waited = 0; waited <= DISPLAY_WAIT_MS; waited += WAIT_MS)
+    if (term->tty == NULL || term->stopped)
+        return;
+    if (count > sizeof(term->input) - term->input_size)
     {
-        ret = libdmview_claim(display, view, claim);
-        if (ret != -ENODEV)
-            break;
-        (void)dmosi_semaphore_wait(wakeup, 1, (int32_t)WAIT_MS);
+        term->input_full = true;
+        (void)libdmview_prop_set_string(term->claim, "status", "Input queue full");
+        return;
     }
-    dmosi_semaphore_destroy(wakeup);
-    return ret;
+    memcpy(term->input + term->input_size, bytes, count);
+    term->input_size += count;
 }
 
-int main(int argc, char* argv[])
+static void send_string(terminal_t *term, const char *text)
 {
-    const char* display = NULL;
-    const char* view = DEFAULT_VIEW;
-    for (int i = 1; i < argc; i++)
-    {
-        if (strcmp(argv[i], "--display") == 0 && i + 1 < argc)
-            display = argv[++i];
-        else if (argv[i][0] != '\0')
-            view = argv[i];
-    }
+    append_input(term, text, strlen(text));
+}
 
-    uint32_t claim = 0;
-    int ret = claim_display(display, view, &claim);
-    if (ret != 0)
+static void send_character(terminal_t *term, uint32_t glyph)
+{
+    unsigned modifiers = term->modifiers | (term->soft_ctrl ? MOD_CTRL : 0);
+    if (term->soft_ctrl)
     {
-        DMOD_LOG_ERROR("terminal: cannot claim %s (%d)\n", (display != NULL) ? display : "a display", ret);
-        return ret;
+        term->soft_ctrl = false;
+        (void)libdmview_prop_set_int(term->claim, "ctrl", 0);
     }
-    DMOD_LOG_INFO("terminal: showing %s on %s\n", view, (display != NULL) ? display : "the display");
-
-    uint32_t taps = 0;
-    libdmview_event_t ev;
-    while ((ret = libdmview_wait_event(claim, &ev, -1)) != -ENOENT)
+    if (modifiers & MOD_CTRL)
     {
-        if (ret != 0)
-            continue;
-        if (strcmp(ev.name, "tap") == 0)                    /* dmod.emit('tap') of the page */
+        if (glyph >= 'a' && glyph <= 'z') glyph -= 'a' - 'A';
+        if (glyph >= '@' && glyph <= '_') glyph &= 31;
+        else if (glyph == ' ') glyph = 0;
+        else if (glyph == '?') glyph = 127;
+    }
+    char data[5];
+    unsigned n = 0;
+    if (modifiers & MOD_ALT)
+        data[n++] = 27;
+    if (glyph > 0xffff && glyph <= 0x10ffff)
+    {
+        data[n++] = (char)(0xf0 | (glyph >> 18));
+        data[n++] = (char)(0x80 | ((glyph >> 12) & 63));
+        data[n++] = (char)(0x80 | ((glyph >> 6) & 63));
+        data[n++] = (char)(0x80 | (glyph & 63));
+    }
+    else
+        n += vt100_utf8(glyph <= 0xffff ? glyph : '?', data + n);
+    append_input(term, data, n);
+}
+
+static void send_key(terminal_t *term, unsigned code)
+{
+    if ((term->modifiers & MOD_CTRL) && code >= DMDRVI_KEY_A && code <= DMDRVI_KEY_Z)
+    {
+        send_character(term, 'a' + code - DMDRVI_KEY_A);
+        return;
+    }
+    if (code >= DMDRVI_KEY_RIGHT && code <= DMDRVI_KEY_UP)
+    {
+        const char directions[] = {'C', 'D', 'B', 'A'};
+        const char sequence[] = {27, term->vt.application_cursor ? 'O' : '[', directions[code - DMDRVI_KEY_RIGHT]};
+        append_input(term, sequence, sizeof(sequence));
+        return;
+    }
+    if (code >= 0x3a && code <= 0x3d)
+    {
+        const char sequence[] = {27, 'O', (char)('P' + code - 0x3a)};
+        append_input(term, sequence, sizeof(sequence));
+        return;
+    }
+    if (code >= 0x59 && code <= 0x63)
+    {
+        if (term->vt.application_keypad)
         {
-            char text[24];
-            Dmod_SnPrintf(text, sizeof(text), "taps: %u", (unsigned)++taps);
-            (void)libdmview_prop_set_string(claim, "taps", text);   /* dmod.prop('taps') of the page */
+            const char sequence[] = {27, 'O', code == 0x63 ? 'n' : code == 0x62 ? 'p' : (char)('q' + code - 0x59)};
+            append_input(term, sequence, sizeof(sequence));
+        }
+        else
+            send_character(term, code == 0x63 ? '.' : code == 0x62 ? '0' : '1' + code - 0x59);
+        return;
+    }
+    switch (code)
+    {
+        case DMDRVI_KEY_ENTER: send_string(term, term->vt.newline ? "\r\n" : "\r"); break;
+        case DMDRVI_KEY_ESCAPE: send_string(term, "\033"); break;
+        case DMDRVI_KEY_BACKSPACE: send_string(term, "\177"); break;
+        case DMDRVI_KEY_TAB: send_string(term, (term->modifiers & MOD_SHIFT) ? "\033[Z" : "\t"); break;
+        case DMDRVI_KEY_DELETE: send_string(term, "\033[3~"); break;
+        case 0x4a: send_string(term, "\033[H"); break;  /* Home */
+        case 0x4d: send_string(term, "\033[F"); break;  /* End */
+        case 0x4b: send_string(term, "\033[5~"); break; /* Page Up */
+        case 0x4e: send_string(term, "\033[6~"); break; /* Page Down */
+        case 0x58: send_string(term, term->vt.application_keypad ? "\033OM" : "\r"); break;
+        default: break;
+    }
+}
+
+static void keyboard(terminal_t *term, bool wanted)
+{
+    if (term->keyboard == wanted)
+        return;
+    if (libdmview_rent_request_text(term->claim, wanted) == 0)
+    {
+        term->keyboard = wanted;
+        (void)libdmview_prop_set_int(term->claim, "keyboard", wanted);
+    }
+}
+
+static void resize(terminal_t *term, unsigned width, unsigned height)
+{
+    unsigned cols = width > 2 * PADDING ? (width - 2 * PADDING) / COLUMN_PX : 1;
+    unsigned rows = height > CONTENT_TOP ? (height - CONTENT_TOP) / ROW_PX : 1;
+    vt100_resize(&term->vt, cols, rows);
+    if (term->tty != NULL)
+        (void)dmtty_pty_resize(term->tty, term->vt.cols, term->vt.rows);
+}
+
+static void event_received(terminal_t *term, const libdmview_event_t *event)
+{
+    if (strcmp(event->name, "char") == 0)
+        send_character(term, (uint32_t)event->value);
+    else if (strcmp(event->name, "key") == 0 || strcmp(event->name, "send") == 0)
+        send_key(term, (unsigned)event->value);
+    else if (strcmp(event->name, "mods") == 0)
+        term->modifiers = (unsigned)event->value;
+    else if (strcmp(event->name, "rent.focus") == 0 && !event->value)
+        term->modifiers = 0;
+    else if (strcmp(event->name, "rent.size") == 0)
+        resize(term, (uint32_t)event->value >> 16, (uint16_t)event->value);
+    else if (strcmp(event->name, "keyboard") == 0 && !term->stopped)
+        keyboard(term, !term->keyboard);
+    else if (strcmp(event->name, "ctrl") == 0 && !term->stopped)
+    {
+        term->soft_ctrl = !term->soft_ctrl;
+        (void)libdmview_prop_set_int(term->claim, "ctrl", term->soft_ctrl);
+    }
+}
+
+/* A missing glyph in DMView has zero advance. Substitute normalized symbols
+ * for DEC scan lines and keep unsupported Unicode aligned with the grid. */
+static uint16_t display_glyph(uint16_t glyph)
+{
+    if (glyph >= 0x23ba && glyph <= 0x23bd)
+        return 0x2500;
+    if ((glyph >= 0x20 && glyph <= 0x7e) || (glyph >= 0xa0 && glyph <= 0x17f) ||
+        (glyph >= 0x2500 && glyph <= 0x257f) || (glyph >= 0x2190 && glyph <= 0x2193) ||
+        glyph == 0x3c0 || glyph == 0x2260 || glyph == 0x2264 || glyph == 0x2265 ||
+        glyph == 0x2588 || glyph == 0x2592 || glyph == 0x25c6)
+        return glyph;
+    return '?';
+}
+
+/* Five text layers share the fixed mono grid: normal, bold, inverse fill,
+ * inverse text and underline. */
+static void paint_row(terminal_t *term, unsigned row)
+{
+    char text[LAYERS][VT_COLS * 3 + 1] = {{0}};
+    unsigned length[LAYERS] = {0}, visible[LAYERS] = {0};
+    vt100_t *vt = &term->vt;
+    unsigned scale = row < vt->rows && vt->line_attributes[row] ? 2 : 1;
+    for (unsigned screen_col = 0; screen_col < VT_COLS; ++screen_col)
+    {
+        unsigned col = screen_col / scale;
+        uint16_t glyphs[LAYERS] = {' ', ' ', ' ', ' ', ' '};
+        if (row < vt->rows && screen_col < vt->cols)
+        {
+            vt_cell_t cell = vt->cells[row][col];
+            bool cursor = vt->cursor_visible && term->blink && row == vt->cursor.y && col == vt->cursor.x;
+            bool reversed = ((cell.attr & VT_REVERSE) != 0) ^ vt->reverse ^ cursor;
+            uint16_t glyph = screen_col % scale || ((cell.attr & VT_BLINK) && !term->blink) ?
+                             ' ' : display_glyph(cell.glyph);
+            if (reversed)
+            {
+                glyphs[2] = 0x2588;
+                glyphs[3] = glyph;
+            }
+            else
+                glyphs[(cell.attr & VT_BOLD) ? 1 : 0] = glyph;
+            if (cell.attr & VT_UNDERLINE)
+                glyphs[4] = '_';
+        }
+        for (unsigned layer = 0; layer < LAYERS; ++layer)
+        {
+            length[layer] += vt100_utf8(glyphs[layer], text[layer] + length[layer]);
+            if (glyphs[layer] != ' ')
+                visible[layer] = length[layer];
         }
     }
-    DMOD_LOG_INFO("terminal: its claim is gone - ends\n");
+    for (unsigned layer = 0; layer < LAYERS; ++layer)
+    {
+        text[layer][visible[layer]] = 0;
+        if (strcmp(text[layer], term->painted[row][layer]) != 0)
+        {
+            char prop[20];
+            Dmod_SnPrintf(prop, sizeof(prop), "r%u.%u", row, layer);
+            (void)libdmview_prop_set_string(term->claim, prop, text[layer]);
+            memcpy(term->painted[row][layer], text[layer], visible[layer] + 1);
+        }
+    }
+}
+
+static void paint(terminal_t *term, uint32_t now)
+{
+    if (now - term->blink_at >= 500)
+    {
+        term->blink = !term->blink;
+        term->blink_at = now;
+        term->vt.dirty |= UINT32_C(1) << term->vt.cursor.y;
+        for (unsigned y = 0; y < term->vt.rows; ++y)
+            for (unsigned x = 0; x < term->vt.cols; ++x)
+                if (term->vt.cells[y][x].attr & VT_BLINK)
+                {
+                    term->vt.dirty |= UINT32_C(1) << y;
+                    break;
+                }
+    }
+    for (unsigned row = 0; row < VT_ROWS; ++row)
+        if (term->vt.dirty & (UINT32_C(1) << row))
+            paint_row(term, row);
+    term->vt.dirty = 0;
+}
+
+static int start_shell(terminal_t *term)
+{
+    char path[DMTTY_MAX_PATH_LEN + 1];
+    int result = dmtty_pty_path(term->tty, path, sizeof(path));
+    if (result != 0)
+        return result;
+    Dmod_StreamRedirection_t redirects[] = {
+        {DMOD_STDIN, path}, {DMOD_STDOUT, path}, {DMOD_STDERR, path}, {DMOD_STDLOG, path}
+    };
+    Dmod_StreamRedirections_t streams = {redirects, sizeof(redirects) / sizeof(redirects[0])};
+    char *args[] = {SHELL};
+    result = Dmod_SpawnModule(SHELL, 1, args, &streams);
+    if (result <= 0)
+        return result ? result : -ENOSYS;
+    term->pid = result;
+    term->started = true;
+    (void)libdmview_prop_set_string(term->claim, "status", SHELL);
     return 0;
+}
+
+static void close_session(terminal_t *term)
+{
+    keyboard(term, false);
+    dmtty_pty_close(term->tty);
+    term->tty = NULL;
+    if (term->pid > 0)
+    {
+        dmosi_process_t child = dmosi_process_find_by_id(term->pid);
+        if (child != NULL)
+        {
+            if (dmosi_process_wait(child, 250) != 0)
+                (void)dmosi_process_kill(child, -ECANCELED);
+            if (dmosi_process_wait(child, 0) == 0)
+                dmosi_process_destroy(child);
+        }
+        term->pid = 0;
+    }
+    term->stopped = true;
+}
+
+static void failure(terminal_t *term, const char *message, int result)
+{
+    char text[64];
+    Dmod_SnPrintf(text, sizeof(text), "%s (%d)", message, result);
+    (void)libdmview_prop_set_string(term->claim, "status", text);
+    close_session(term);
+}
+
+static void tick(terminal_t *term)
+{
+    uint32_t now = dmosi_get_tick_count();
+    if (term->tty != NULL && !term->started)
+    {
+        int result = start_shell(term);
+        if (result == -EAGAIN)
+        {
+            if (now - term->opened > 3000)
+                failure(term, "TTY not ready", result);
+        }
+        else if (result != 0)
+            failure(term, "Cannot start dmell", result);
+    }
+    if (term->started && term->tty != NULL)
+    {
+        uint8_t output[256];
+        int count = 0;
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            count = dmtty_pty_read(term->tty, output, sizeof(output));
+            if (count <= 0)
+                break;
+            for (int j = 0; j < count; ++j)
+            {
+                char reply[24];
+                size_t size = vt100_feed(&term->vt, output[j], reply);
+                if (size != 0)
+                    append_input(term, reply, size);
+            }
+        }
+        if (term->input_size && dmtty_pty_write(term->tty, term->input, term->input_size) == 0)
+        {
+            term->input_size = 0;
+            if (term->input_full)
+            {
+                term->input_full = false;
+                (void)libdmview_prop_set_string(term->claim, "status", SHELL);
+            }
+        }
+        dmosi_process_t child = dmosi_process_find_by_id(term->pid);
+        if (count == 0 && (child == NULL || dmosi_process_wait(child, 0) == 0))
+        {
+            (void)libdmview_prop_set_string(term->claim, "status", "Shell exited");
+            close_session(term);
+        }
+    }
+    paint(term, now);
+}
+
+int main(int argc, char **argv)
+{
+    const char *display = NULL, *view = NULL;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (!strcmp(argv[i], "--display") && i + 1 < argc)
+            display = argv[++i];
+        else if (!strcmp(argv[i], "--view") && i + 1 < argc)
+            view = argv[++i];
+        else
+            return -EINVAL;
+    }
+    if (view == NULL)
+    {
+        void *file = Dmod_FileOpen(EXTERNAL_VIEW, "rb");
+        view = file != NULL ? EXTERNAL_VIEW : EMBEDDED_VIEW;
+        if (file != NULL)
+            Dmod_FileClose(file);
+    }
+    terminal_t *term = Dmod_Malloc(sizeof(*term));
+    if (term == NULL)
+        return -ENOMEM;
+    memset(term, 0, sizeof(*term));
+    int result = libdmview_claim(display, view, &term->claim);
+    if (result != 0)
+    {
+        Dmod_Free(term);
+        return result;
+    }
+    vt100_init(&term->vt, VT_COLS, VT_ROWS);
+    term->blink = true;
+    term->opened = term->blink_at = dmosi_get_tick_count();
+    result = dmtty_pty_create(&term->tty);
+    if (result != 0)
+        failure(term, "Cannot open TTY", result);
+    else
+    {
+        uint16_t width = 480, height = 800;
+        (void)libdmview_rent_get_size(term->claim, &width, &height);
+        resize(term, width, height);
+        keyboard(term, true);
+    }
+    libdmview_event_t event;
+    while ((result = libdmview_wait_event(term->claim, &event, WAIT_MS)) == 0 || result == -ETIMEDOUT)
+    {
+        if (result == 0)
+            event_received(term, &event);
+        tick(term);
+    }
+    close_session(term);
+    (void)libdmview_release(term->claim);
+    Dmod_Free(term);
+    return result == -ENOENT ? 0 : result;
 }

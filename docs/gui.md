@@ -1,34 +1,21 @@
-# The graphical interface of terminal
+# PhoneUI integration
 
-`terminal` is an application of the launcher: it has a **page** (its view), an **icon**, and it runs in the part of the screen that its
-owner gives it - or on a whole display.
+The graphical launcher passes Terminal the name of its rent using
+`--display`. The app claims that rent with `libdmview_claim()`, requests
+text input and uses the rent's size for the grid. The view and the model
+are independent of any specific on-screen keyboard.
 
-| What | Where |
-|------|-------|
-| the page: HTML, CSS and JavaScript (also Tailwind), laid out as a browser does | `views/terminal.html` |
-| how it is converted: the view's name, the element it is made of, the size it is laid out for | `views/terminal.html.ini` |
-| the page in a browser (what the application would do) | `views/dmod.js` |
-| the fonts | the ones of dmview: Roboto as `sans-12` ... `sans-32`, `sans-bold-12` ... `sans-bold-32`; a font of its own is a `@font-face` with a `.ttf` next to the page |
-| the icon (a default one; another for a kind of screen is `icons/<screen>/icon.svg`) | `icons/` |
-| the application: claims the display or the rent, sets properties, takes events | `src/terminal.c` |
+The view defines `status`, `keyboard`, `ctrl` and five text layers per row.
+The native view is generated from `views/terminal.dmvs.in` by CMake. The
+layers draw normal and bold text, reverse background and foreground, and
+underline at the same fixed-width coordinates. The VT100 model tracks the
+cursor and recognizes control sequences independently of presentation.
 
-## The build
+The toolbar emits `keyboard`, `ctrl` and `send` events. `send` carries a USB
+HID usage, the same namespace as the focused claim's `key` event. The
+`char` and `mods` events carry translated Unicode characters and modifier
+state. Keyboard visibility is decided by PhoneUI. Terminal sends only the
+request and reacts to `rent.size`.
 
-Nothing of the conversion is in this repository: dmod does it (`DMOD_ASSETS_PATHS`, see "Pages" in dmod's `scripts/CMakeLists.txt`).
-When CMake configures, the converter `todmvs` (downloaded with `dmf-get`, with `dmvs_html` and `dmvs_js`) turns the page into a view with the
-fonts and images it draws, and at the build they become `terminal.dmv`, `.dmvf` and `.dmvi` of `build/views/`; the icon becomes `icon.dmvi`
-(`DMOD_ICON_PATH`). The `.dmr` puts them into the package (`views=`, `icon=`); the system installs the icon where the launcher lists applications.
-
-A page for several kinds of screens: one directory of the page for each, named after the screen and ending in its size
-(`views/epaper-240x320/terminal.html`), and `set(DMOD_ASSETS_SCREENS epaper-240x320 ...)` in `CMakeLists.txt`.
-
-## The page and the application
-
-They talk through the channel of the claim - the names are the contract:
-
-- `dmod.prop('taps', 'taps: 0')` in the page is a property that the application sets with `libdmview_prop_set_string(claim, "taps", ...)`;
-  `dmod.onchange('taps', fn)` runs when it changes.
-- `dmod.emit('tap')` in the page is an event that the application takes with `libdmview_wait_event()`.
-- With a font of the page's own (not the fonts of dmview), every character that the application may send must be in the page or its scripts: the view has only those.
-
-Open `views/terminal.html` in a browser to design it: `views/dmod.js` plays the application.
+The PTY uses an ordinary dmtty slave for the shell. The master never reads
+the system console and only sees bytes from its own session.
