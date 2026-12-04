@@ -287,9 +287,10 @@ static void close_session(terminal_t *term)
         dmosi_process_t child = dmosi_process_find_by_id(term->pid);
         if (child != NULL)
         {
-            if (dmosi_process_wait(child, 250) != 0)
+            if (dmosi_process_get_state(child) != DMOSI_PROCESS_STATE_TERMINATED &&
+                dmosi_process_wait(child, 250) != 0)
                 (void)dmosi_process_kill(child, -ECANCELED);
-            if (dmosi_process_wait(child, 0) == 0)
+            if (dmosi_process_get_state(child) == DMOSI_PROCESS_STATE_TERMINATED)
                 dmosi_process_destroy(child);
         }
         term->pid = 0;
@@ -346,7 +347,7 @@ static void tick(terminal_t *term)
             }
         }
         dmosi_process_t child = dmosi_process_find_by_id(term->pid);
-        if (count == 0 && (child == NULL || dmosi_process_wait(child, 0) == 0))
+        if (count == 0 && (child == NULL || dmosi_process_get_state(child) == DMOSI_PROCESS_STATE_TERMINATED))
         {
             (void)libdmview_prop_set_string(term->claim, "status", "Shell exited");
             close_session(term);
