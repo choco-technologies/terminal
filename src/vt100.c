@@ -2,11 +2,13 @@
 #include "terminal_palette.h"
 #include <string.h>
 
+_Static_assert(VT_ROWS <= 64, "The dirty-row mask must cover the screen");
+
 enum state { GROUND, ESCAPE, CSI, CHARSET, LINE_SIZE, IGNORE_STRING, STRING_ESCAPE };
 
 static unsigned min(unsigned a, unsigned b) { return a < b ? a : b; }
 
-static void mark(vt100_t *vt, unsigned row) { vt->dirty |= UINT32_C(1) << row; }
+static void mark(vt100_t *vt, unsigned row) { vt->dirty |= UINT64_C(1) << row; }
 
 static void blank(vt100_t *vt, unsigned row, unsigned start, unsigned end, vt_style_t style)
 {
@@ -21,6 +23,71 @@ static vt_style_t erase_style(const vt100_t *vt)
     vt_style_t style = vt->cursor.style;
     style.attr &= VT_REVERSE | VT_BOLD;
     return style;
+}
+
+void vt100_set_history(vt100_t *vt, vt_history_line_t *lines, unsigned capacity)
+{
+    vt->history = lines;
+    vt->history_capacity = lines != NULL ? capacity : 0;
+    vt->history_head = 0;
+    vt->history_count = 0;
+    vt->history_offset = 0;
+    vt->viewport_dirty = true;
+}
+
+static const vt_history_line_t *history_line(const vt100_t *vt, unsigned index)
+{
+    return &vt->history[(vt->history_head + index) % vt->history_capacity];
+}
+
+void vt100_scroll_view(vt100_t *vt, int delta)
+{
+    int64_t offset = (int64_t)vt->history_offset + delta;
+    unsigned next = offset < 0 ? 0 : offset > vt->history_count ? vt->history_count : (unsigned)offset;
+    if (next != vt->history_offset)
+    {
+        vt->history_offset = next;
+        vt->viewport_dirty = true;
+    }
+}
+
+vt_view_line_t vt100_view_line(const vt100_t *vt, unsigned row)
+{
+    if (row >= vt->rows)
+        return (vt_view_line_t){0};
+    unsigned index = vt->history_count - vt->history_offset + row;
+    if (index < vt->history_count)
+    {
+        const vt_history_line_t *line = history_line(vt, index);
+        return (vt_view_line_t){line->cells, line->attributes};
+    }
+    unsigned live_row = index - vt->history_count;
+    return (vt_view_line_t){vt->cells[live_row], vt->line_attributes[live_row]};
+}
+
+static void remember(vt100_t *vt, unsigned count)
+{
+    if (vt->history_capacity == 0)
+        return;
+    for (unsigned row = 0; row < count; ++row)
+    {
+        unsigned index = (vt->history_head + vt->history_count) % vt->history_capacity;
+        vt_history_line_t *line = &vt->history[index];
+        memcpy(line->cells, vt->cells[row], sizeof(line->cells));
+        line->attributes = vt->line_attributes[row];
+        if (vt->history_count == vt->history_capacity)
+            vt->history_head = (vt->history_head + 1) % vt->history_capacity;
+        else
+            ++vt->history_count;
+    }
+    /* Keep a scrolled viewport anchored when live output advances. */
+    if (vt->history_offset != 0)
+    {
+        unsigned offset = vt->history_offset + count;
+        vt->history_offset = min(vt->history_count, offset);
+        if (vt->history_offset < offset)
+            vt->viewport_dirty = true;
+    }
 }
 
 static void scroll(vt100_t *vt, unsigned top, unsigned bottom, unsigned count, bool down)
@@ -53,6 +120,14 @@ static void scroll(vt100_t *vt, unsigned top, unsigned bottom, unsigned count, b
         mark(vt, y);
 }
 
+/* Only upward scrolling of the entire screen contributes to history. */
+static void scroll_output(vt100_t *vt, unsigned count)
+{
+    if (vt->top == 0 && vt->bottom == vt->rows - 1)
+        remember(vt, min(count, vt->rows));
+    scroll(vt, vt->top, vt->bottom, count, false);
+}
+
 static unsigned line_cols(const vt100_t *vt)
 {
     return vt->line_attributes[vt->cursor.y] ? (vt->cols + 1) / 2 : vt->cols;
@@ -73,7 +148,7 @@ static void index_line(vt100_t *vt, bool reverse)
     if (reverse && y == vt->top)
         scroll(vt, vt->top, vt->bottom, 1, true);
     else if (!reverse && y == vt->bottom)
-        scroll(vt, vt->top, vt->bottom, 1, false);
+        scroll_output(vt, 1);
     else if (reverse && y != 0)
         --y;
     else if (!reverse && y + 1 < vt->rows)
@@ -90,8 +165,34 @@ void vt100_init(vt100_t *vt, unsigned cols, unsigned rows)
     for (unsigned col = 8; col < VT_COLS; col += 8)
         vt->tabs[col] = true;
     vt->wrap = vt->cursor_visible = true;
+    vt->viewport_dirty = true;
     for (unsigned y = 0; y < VT_ROWS; ++y)
         blank(vt, y, 0, VT_COLS, (vt_style_t){0});
+}
+
+static void restore_history(vt100_t *vt, unsigned rows)
+{
+    unsigned count = min(rows - vt->rows, vt->history_count);
+    if (count != 0)
+    {
+        memmove(vt->cells[count], vt->cells[0], vt->rows * sizeof(vt->cells[0]));
+        memmove(vt->line_attributes + count, vt->line_attributes, vt->rows);
+        vt->history_count -= count;
+        for (unsigned row = 0; row < count; ++row)
+        {
+            const vt_history_line_t *line = history_line(vt, vt->history_count + row);
+            memcpy(vt->cells[row], line->cells, sizeof(vt->cells[row]));
+            vt->line_attributes[row] = line->attributes;
+        }
+        vt->history_offset = min(vt->history_offset, vt->history_count);
+        vt->cursor.y += count;
+        vt->saved.y = min(rows - 1, vt->saved.y + count);
+    }
+    for (unsigned row = vt->rows + count; row < rows; ++row)
+    {
+        blank(vt, row, 0, VT_COLS, (vt_style_t){0});
+        vt->line_attributes[row] = 0;
+    }
 }
 
 void vt100_resize(vt100_t *vt, unsigned cols, unsigned rows)
@@ -103,9 +204,13 @@ void vt100_resize(vt100_t *vt, unsigned cols, unsigned rows)
     if (vt->cursor.y >= rows)
     {
         unsigned shift = vt->cursor.y + 1 - rows;
+        remember(vt, shift);
         scroll(vt, 0, vt->rows - 1, shift, false);
         vt->cursor.y -= shift;
+        vt->saved.y = vt->saved.y > shift ? vt->saved.y - shift : 0;
     }
+    else if (rows > vt->rows)
+        restore_history(vt, rows);
     for (unsigned y = rows; y < VT_ROWS; ++y)
     {
         blank(vt, y, 0, VT_COLS, (vt_style_t){0});
@@ -119,7 +224,7 @@ void vt100_resize(vt100_t *vt, unsigned cols, unsigned rows)
     vt->top = 0;
     vt->bottom = rows - 1;
     move(vt, vt->cursor.x, vt->cursor.y);
-    vt->dirty = UINT32_MAX;
+    vt->viewport_dirty = true;
 }
 
 static uint16_t graphics(uint8_t byte)
@@ -182,6 +287,11 @@ static void erase(vt100_t *vt, bool display, unsigned mode)
 {
     unsigned x = vt->cursor.x, y = vt->cursor.y;
     vt_style_t style = erase_style(vt);
+    if (display && mode == 3)
+    {
+        vt100_set_history(vt, vt->history, vt->history_capacity);
+        return;
+    }
     if (mode > 2)
         return;
     if (!display)
@@ -313,7 +423,7 @@ static void mode(vt100_t *vt, unsigned value, bool on)
     switch (value)
     {
         case 1: vt->application_cursor = on; break;
-        case 5: vt->reverse = on; vt->dirty = UINT32_MAX; break;
+        case 5: vt->reverse = on; vt->viewport_dirty = true; break;
         case 6: vt->origin = on; move(vt, 0, on ? vt->top : 0); break;
         case 7: vt->wrap = on; vt->cursor.wrap_pending = false; break;
         case 25: vt->cursor_visible = on; mark(vt, vt->cursor.y); break;
@@ -374,7 +484,7 @@ static size_t csi(vt100_t *vt, uint8_t final, char *reply)
         case '@': case 'P': case 'X': edit_characters(vt, final, n); break;
         case 'L': if (y >= vt->top && y <= vt->bottom) scroll(vt, y, vt->bottom, n, true); break;
         case 'M': if (y >= vt->top && y <= vt->bottom) scroll(vt, y, vt->bottom, n, false); break;
-        case 'S': scroll(vt, vt->top, vt->bottom, n, false); break;
+        case 'S': scroll_output(vt, n); break;
         case 'T': scroll(vt, vt->top, vt->bottom, n, true); break;
         case 'g':
             if (vt->params[0] == 0) vt->tabs[x] = false;
@@ -446,7 +556,14 @@ static void escape(vt100_t *vt, uint8_t byte)
         case 'M': index_line(vt, true); break;
         case '=': vt->application_keypad = true; break;
         case '>': vt->application_keypad = false; break;
-        case 'c': vt100_init(vt, vt->cols, vt->rows); break;
+        case 'c':
+        {
+            vt_history_line_t *lines = vt->history;
+            unsigned capacity = vt->history_capacity;
+            vt100_init(vt, vt->cols, vt->rows);
+            vt100_set_history(vt, lines, capacity);
+            break;
+        }
         default: break;
     }
 }
@@ -512,7 +629,7 @@ size_t vt100_feed(vt100_t *vt, uint8_t byte, char reply[24])
                 for (unsigned y = 0; y < vt->rows; ++y)
                     for (unsigned x = 0; x < vt->cols; ++x)
                         vt->cells[y][x] = (vt_cell_t){.glyph = 'E'};
-                vt->dirty = UINT32_MAX;
+                vt->dirty = UINT64_MAX;
             }
             vt->state = GROUND;
             break;

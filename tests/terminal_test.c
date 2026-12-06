@@ -154,3 +154,79 @@ DMOD_TEST_STEP(switch_to_80_columns)
     vt100_resize(&vt, VT_COLS, 4);
     DMOD_TEST_EXPECT_EQ(vt.cells[1][79].glyph, ' ');
 }
+
+DMOD_TEST_STEP(scrollback_preserves_styles_and_follows_the_viewport)
+{
+    char reply[24];
+    vt_history_line_t lines[3];
+    vt100_init(&vt, 10, 3);
+    vt100_set_history(&vt, lines, 3);
+
+    feed("\033[31m\033#6A\033[0m\r\nB\r\nC\r\nD", reply);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 1);
+    DMOD_TEST_EXPECT_EQ(vt100_view_line(&vt, 0).cells[0].glyph, 'B');
+    vt100_scroll_view(&vt, 8);
+    vt_view_line_t first = vt100_view_line(&vt, 0);
+    DMOD_TEST_EXPECT_EQ(vt.history_offset, 1);
+    DMOD_TEST_EXPECT_EQ(first.cells[0].glyph, 'A');
+    DMOD_TEST_EXPECT_EQ(first.cells[0].style.fg, VT_BLACK + 1);
+    DMOD_TEST_EXPECT_EQ(first.attributes, 4);
+
+    feed("\r\nE\r\nF", reply);
+    DMOD_TEST_EXPECT_EQ(vt.history_offset, 3);
+    DMOD_TEST_EXPECT_EQ(vt100_view_line(&vt, 0).cells[0].glyph, 'A');
+    feed("\r\nG", reply);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 3);
+    DMOD_TEST_EXPECT_EQ(vt.history_offset, 3);
+    DMOD_TEST_EXPECT_EQ(vt100_view_line(&vt, 0).cells[0].glyph, 'B');
+    vt100_scroll_view(&vt, -8);
+    DMOD_TEST_EXPECT_EQ(vt.history_offset, 0);
+    DMOD_TEST_EXPECT_EQ(vt100_view_line(&vt, 2).cells[0].glyph, 'G');
+}
+
+DMOD_TEST_STEP(resize_restores_previous_output_and_keeps_the_cursor)
+{
+    char reply[24];
+    vt_history_line_t lines[5];
+    vt100_init(&vt, 10, 5);
+    vt100_set_history(&vt, lines, 5);
+
+    feed("A\r\nB\r\nC\r\nD\r\nE", reply);
+    vt100_resize(&vt, 10, 2);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 3);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].glyph, 'D');
+    DMOD_TEST_EXPECT_EQ(vt.cursor.y, 1);
+    feed("\r\nF", reply);
+    vt100_resize(&vt, 10, 5);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 1);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].glyph, 'B');
+    DMOD_TEST_EXPECT_EQ(vt.cells[3][0].glyph, 'E');
+    DMOD_TEST_EXPECT_EQ(vt.cells[4][0].glyph, 'F');
+    DMOD_TEST_EXPECT_EQ(vt.cursor.y, 4);
+
+    vt100_resize(&vt, 10, VT_ROWS);
+    vt.dirty = 0;
+    feed("\033[36;1HX", reply);
+    DMOD_TEST_EXPECT_EQ(vt.cells[35][0].glyph, 'X');
+    DMOD_TEST_EXPECT_TRUE((vt.dirty & (UINT64_C(1) << 35)) != 0);
+}
+
+DMOD_TEST_STEP(scrollback_ignores_scroll_regions_and_survives_reset)
+{
+    char reply[24];
+    vt_history_line_t lines[2];
+    vt100_init(&vt, 10, 4);
+    vt100_set_history(&vt, lines, 2);
+    feed("A\r\nB\r\nC\r\nD\r\nE", reply);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 1);
+    feed("\033[2;3r\033[3;1H\n\033[1;1H\033[M", reply);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 1);
+    vt100_scroll_view(&vt, 1);
+    feed("\033[3J", reply);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 0);
+    DMOD_TEST_EXPECT_EQ(vt.history_offset, 0);
+    DMOD_TEST_EXPECT_EQ(vt.cells[0][0].glyph, 'B');
+    feed("\033cA\r\nB\r\nC\r\nD\r\nE", reply);
+    DMOD_TEST_EXPECT_EQ(vt.history_capacity, 2);
+    DMOD_TEST_EXPECT_EQ(vt.history_count, 1);
+}

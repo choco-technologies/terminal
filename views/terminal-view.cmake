@@ -4,10 +4,11 @@ set(TERMINAL_COMPACT_COLS 80)
 set(TERMINAL_STANDARD_CELL_WIDTH 8)
 set(TERMINAL_COMPACT_CELL_WIDTH 6)
 set(TERMINAL_STANDARD_PADDING 8)
-set(TERMINAL_RENDER_ROWS 32)
+set(TERMINAL_VIEW_HEIGHT 800)
 set(TERMINAL_ROW_HEIGHT 18)
 set(TERMINAL_CONTENT_TOP 50)
 set(TERMINAL_BG_GROUP_SIZE 6)
+math(EXPR TERMINAL_RENDER_ROWS "(${TERMINAL_VIEW_HEIGHT} - ${TERMINAL_CONTENT_TOP}) / ${TERMINAL_ROW_HEIGHT}")
 
 configure_file(src/terminal_layout.h.in terminal_layout.h @ONLY)
 
@@ -53,7 +54,7 @@ foreach(color RANGE 1 18)
 endforeach()
 
 foreach(row RANGE 0 ${terminal_last_row})
-    math(EXPR top "${TERMINAL_CONTENT_TOP} + ${row} * ${TERMINAL_ROW_HEIGHT}")
+    math(EXPR top "${row} * ${TERMINAL_ROW_HEIGHT}")
     string(APPEND TERMINAL_ROWS
         "        BOX @row${row}, 0, ${top}, ${TERMINAL_COMPACT_WIDTH}, ${TERMINAL_ROW_HEIGHT}, OPAQUE\n"
         "        FILL  ${TERMINAL_BACKGROUND}\n"
