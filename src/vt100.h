@@ -21,6 +21,16 @@ typedef struct {
 } vt_cell_t;
 
 typedef struct {
+    vt_cell_t cells[VT_COLS];
+    uint8_t attributes;
+} vt_history_line_t;
+
+typedef struct {
+    const vt_cell_t *cells;
+    uint8_t attributes;
+} vt_view_line_t;
+
+typedef struct {
     unsigned x, y;
     vt_style_t style;
     uint8_t charset;
@@ -33,7 +43,10 @@ typedef struct {
     vt_cursor_t cursor, saved;
     unsigned cols, rows, top, bottom;
     bool tabs[VT_COLS];
-    uint32_t dirty;
+    uint64_t dirty;
+    bool viewport_dirty;
+    vt_history_line_t *history;
+    unsigned history_capacity, history_head, history_count, history_offset;
     bool wrap, origin, insert, newline, reverse, cursor_visible, application_cursor, application_keypad;
     uint8_t state, private_mode, params_count, charset_target, utf_left, line_attributes[VT_ROWS];
     unsigned params[16];
@@ -41,6 +54,12 @@ typedef struct {
 } vt100_t;
 
 void vt100_init(vt100_t *vt, unsigned cols, unsigned rows);
+/* The history storage belongs to the caller. A capacity of zero disables it. */
+void vt100_set_history(vt100_t *vt, vt_history_line_t *lines, unsigned capacity);
+/* Positive deltas move toward older lines. */
+void vt100_scroll_view(vt100_t *vt, int delta);
+vt_view_line_t vt100_view_line(const vt100_t *vt, unsigned row);
+
 void vt100_resize(vt100_t *vt, unsigned cols, unsigned rows);
 size_t vt100_feed(vt100_t *vt, uint8_t byte, char reply[24]);
 unsigned vt100_utf8(uint32_t glyph, char out[4]);

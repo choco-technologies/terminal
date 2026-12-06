@@ -1,6 +1,6 @@
 ; Native DMView layout for the fixed-width terminal screen.
 .view terminal
-.size 480, 800
+.size 480, @TERMINAL_VIEW_HEIGHT@
 .entry draw
 .font mono, "terminal-mono-13"
 .font compact_mono, "terminal-mono-10"
@@ -8,12 +8,14 @@
 .prop $ctrl, int, 0, "ctrl"
 .prop $keyboard, int, 0, "keyboard"
 .prop $compact, int, 0, "compact"
+.prop $history, int, 0, "history"
 .var $columns_label, str[3], "54"
 .var $cell_width, int, @TERMINAL_STANDARD_CELL_WIDTH@
 .var $line_left, int, @TERMINAL_STANDARD_PADDING@
 .var $line_width, int, @TERMINAL_STANDARD_WIDTH@
 .var $key_width, int, 53
 .var $key_x, int, 0
+.var $viewport_height, int, 0
 .var $bg_pack, int, 0
 .var $bg_color, int, 0
 .var $bg_x, int, 0
@@ -21,6 +23,9 @@
 draw:
         FILL  @TERMINAL_BACKGROUND@
         TEXT  8, 3, $view.w, 16, $status, mono, #96AA9F, LEFT|TOP
+        JEQ   $history, 0, .toolbar
+        TEXT  0, 3, $view.w, 16, "History ", mono, #B6D2C3, RIGHT|TOP
+.toolbar:
         SET   $key_width, $view.w
         DIV   $key_width, 9
         SET   $columns_label, "@TERMINAL_STANDARD_COLS@"
@@ -29,7 +34,23 @@ draw:
 .keys:
         SET   $key_x, 0
 @TERMINAL_KEYS@
+        SET   $viewport_height, $view.h
+        SUB   $viewport_height, @TERMINAL_CONTENT_TOP@
+        JLE   $viewport_height, 0, .end
+        BOX   @viewport, 0, @TERMINAL_CONTENT_TOP@, $view.w, $viewport_height
+        ON    PRESS, scroll_begin
+        ON    DRAG, scroll_drag
 @TERMINAL_ROWS@
+        END
+.end:
+        RET
+
+scroll_begin:
+        EMIT  "scroll.begin", 0
+        RET
+
+scroll_drag:
+        EMIT  "scroll.drag", $ev.dy
         RET
 
 ; Opaque rows can redraw independently of the view entry point.

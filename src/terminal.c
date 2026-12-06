@@ -11,6 +11,8 @@
 #define EMBEDDED_VIEW "/eviews/terminal/terminal.dmv"
 #define SHELL "dmell"
 #define WAIT_MS 25
+#define DEFAULT_SCROLLBACK_LINES 128u
+#define MAX_SCROLLBACK_LINES 1024u
 #define COLOR_DEFAULT_FG (VT_BRIGHT_WHITE + 1)
 #define COLOR_BOLD_FG (VT_BRIGHT_WHITE + 2)
 #define COLOR_COUNT (COLOR_BOLD_FG + 1)
@@ -28,6 +30,8 @@ typedef struct {
     bool stopped, keyboard, soft_ctrl, blink, input_full, compact;
     unsigned width, height;
     unsigned modifiers;
+    int drag_pixels;
+    bool browsing_history;
     uint32_t blink_at;
     uint8_t input[256];
     size_t input_size;
@@ -51,9 +55,15 @@ static void append_input(terminal_t *term, const void *bytes, size_t count)
     term->input_size += count;
 }
 
+static void send_input(terminal_t *term, const void *bytes, size_t count)
+{
+    vt100_scroll_view(&term->vt, -(int)term->vt.history_offset);
+    append_input(term, bytes, count);
+}
+
 static void send_string(terminal_t *term, const char *text)
 {
-    append_input(term, text, strlen(text));
+    send_input(term, text, strlen(text));
 }
 
 static void send_character(terminal_t *term, uint32_t glyph)
@@ -84,7 +94,7 @@ static void send_character(terminal_t *term, uint32_t glyph)
     }
     else
         n += vt100_utf8(glyph <= 0xffff ? glyph : '?', data + n);
-    append_input(term, data, n);
+    send_input(term, data, n);
 }
 
 static void send_key(terminal_t *term, unsigned code)
@@ -98,13 +108,13 @@ static void send_key(terminal_t *term, unsigned code)
     {
         const char directions[] = {'C', 'D', 'B', 'A'};
         const char sequence[] = {27, term->vt.application_cursor ? 'O' : '[', directions[code - DMDRVI_KEY_RIGHT]};
-        append_input(term, sequence, sizeof(sequence));
+        send_input(term, sequence, sizeof(sequence));
         return;
     }
     if (code >= 0x3a && code <= 0x3d)
     {
         const char sequence[] = {27, 'O', (char)('P' + code - 0x3a)};
-        append_input(term, sequence, sizeof(sequence));
+        send_input(term, sequence, sizeof(sequence));
         return;
     }
     if (code >= 0x59 && code <= 0x63)
@@ -112,7 +122,7 @@ static void send_key(terminal_t *term, unsigned code)
         if (term->vt.application_keypad)
         {
             const char sequence[] = {27, 'O', code == 0x63 ? 'n' : code == 0x62 ? 'p' : (char)('q' + code - 0x59)};
-            append_input(term, sequence, sizeof(sequence));
+            send_input(term, sequence, sizeof(sequence));
         }
         else
             send_character(term, code == 0x63 ? '.' : code == 0x62 ? '0' : '1' + code - 0x59);
@@ -186,6 +196,14 @@ static void event_received(terminal_t *term, const libdmview_event_t *event)
         term->modifiers = 0;
     else if (strcmp(event->name, "rent.size") == 0)
         resize(term, (uint32_t)event->value >> 16, (uint16_t)event->value);
+    else if (strcmp(event->name, "scroll.begin") == 0)
+        term->drag_pixels = 0;
+    else if (strcmp(event->name, "scroll.drag") == 0)
+    {
+        const int64_t pixels = (int64_t)term->drag_pixels + event->value;
+        vt100_scroll_view(&term->vt, (int)(pixels / TERMINAL_ROW_HEIGHT));
+        term->drag_pixels = (int)(pixels % TERMINAL_ROW_HEIGHT);
+    }
     else if (strcmp(event->name, "keyboard") == 0 && !term->stopped)
         keyboard(term, !term->keyboard);
     else if (strcmp(event->name, "columns") == 0)
@@ -217,10 +235,9 @@ typedef struct {
     bool underline;
 } paint_cell_t;
 
-static paint_cell_t paint_cell(const terminal_t *term, unsigned row, unsigned col, unsigned scale)
+static paint_cell_t paint_cell(const terminal_t *term, const vt_cell_t *cell, unsigned row, unsigned col, unsigned scale)
 {
     const vt100_t *vt = &term->vt;
-    const vt_cell_t *cell = &vt->cells[row][col / scale];
     vt_style_t style = cell->style;
     bool bold = (style.attr & VT_BOLD) != 0;
     unsigned fg = style.fg;
@@ -229,9 +246,10 @@ static paint_cell_t paint_cell(const terminal_t *term, unsigned row, unsigned co
     else if (bold && fg < VT_BRIGHT_BLACK)
         fg += VT_BRIGHT_BLACK - VT_BLACK;
     unsigned bg = style.bg;
-    bool cursor = vt->cursor_visible && term->blink && row == vt->cursor.y && col / scale == vt->cursor.x;
+    bool live = vt->history_offset == 0;
+    bool cursor = live && vt->cursor_visible && term->blink && row == vt->cursor.y && col / scale == vt->cursor.x;
     bool reverse = ((style.attr & VT_REVERSE) != 0) ^ vt->reverse ^ cursor;
-    bool visible = col % scale == 0 && (!(style.attr & VT_BLINK) || term->blink);
+    bool visible = col % scale == 0 && (!live || !(style.attr & VT_BLINK) || term->blink);
     return (paint_cell_t){
         .glyph = visible ? display_glyph(cell->glyph) : ' ',
         .fg = reverse ? bg : fg,
@@ -291,14 +309,15 @@ static void paint_background(terminal_t *term, const paint_cell_t *cells, unsign
 static void paint_row(terminal_t *term, unsigned row)
 {
     const vt100_t *vt = &term->vt;
-    unsigned cols = row < vt->rows ? vt->cols : 0;
-    unsigned scale = vt->line_attributes[row] ? 2 : 1;
+    const vt_view_line_t line = vt100_view_line(vt, row);
+    unsigned cols = line.cells != NULL ? vt->cols : 0;
+    unsigned scale = line.attributes ? 2 : 1;
     paint_cell_t cells[VT_COLS];
     uint32_t foregrounds = 0;
     bool underlined = false;
     for (unsigned col = 0; col < cols; ++col)
     {
-        paint_cell_t cell = paint_cell(term, row, col, scale);
+        paint_cell_t cell = paint_cell(term, &line.cells[col / scale], row, col, scale);
         cells[col] = cell;
         if (cell.glyph != ' ')
             foregrounds |= UINT32_C(1) << cell.fg;
@@ -316,23 +335,42 @@ static void paint_row(terminal_t *term, unsigned row)
 
 static void paint(terminal_t *term, uint32_t now)
 {
+    vt100_t *vt = &term->vt;
+    const bool browsing = vt->history_offset != 0;
+    if (browsing != term->browsing_history)
+    {
+        (void)libdmview_prop_set_int(term->claim, "history", browsing);
+        term->browsing_history = browsing;
+    }
+
     if (now - term->blink_at >= 500)
     {
         term->blink = !term->blink;
         term->blink_at = now;
-        term->vt.dirty |= UINT32_C(1) << term->vt.cursor.y;
-        for (unsigned y = 0; y < term->vt.rows; ++y)
-            for (unsigned x = 0; x < term->vt.cols; ++x)
-                if (term->vt.cells[y][x].style.attr & VT_BLINK)
-                {
-                    term->vt.dirty |= UINT32_C(1) << y;
-                    break;
-                }
+        if (!browsing)
+        {
+            vt->dirty |= UINT64_C(1) << vt->cursor.y;
+            for (unsigned y = 0; y < vt->rows; ++y)
+                for (unsigned x = 0; x < vt->cols; ++x)
+                    if (vt->cells[y][x].style.attr & VT_BLINK)
+                    {
+                        vt->dirty |= UINT64_C(1) << y;
+                        break;
+                    }
+        }
     }
+
+    /* Live row zero appears below any history rows at the top of the viewport. */
+    uint64_t dirty = 0;
+    if (vt->viewport_dirty)
+        dirty = UINT64_MAX;
+    else if (vt->history_offset < VT_ROWS)
+        dirty = vt->dirty << vt->history_offset;
     for (unsigned row = 0; row < VT_ROWS; ++row)
-        if (term->vt.dirty & (UINT32_C(1) << row))
+        if (dirty & (UINT64_C(1) << row))
             paint_row(term, row);
-    term->vt.dirty = 0;
+    vt->dirty = 0;
+    vt->viewport_dirty = false;
 }
 
 static int start_shell(terminal_t *term)
@@ -425,31 +463,72 @@ static void tick(terminal_t *term)
     paint(term, now);
 }
 
+static bool parse_scrollback(const char *text, unsigned *lines)
+{
+    if (text == NULL || text[0] == '\0')
+        return false;
+    unsigned number = 0;
+    for (const char *c = text; *c != '\0'; ++c)
+    {
+        if (*c < '0' || *c > '9')
+            return false;
+        number = 10 * number + (unsigned)(*c - '0');
+        if (number > MAX_SCROLLBACK_LINES)
+            return false;
+    }
+    *lines = number;
+    return true;
+}
+
+static const char *installed_view(char *path, size_t size)
+{
+    char executable[DMOD_MAX_FILE_PATH_LENGTH];
+    if (Dmod_FindModuleFile("terminal", NULL, executable, sizeof(executable)))
+    {
+        char *name = strrchr(executable, '/');
+        if (name != NULL && name - executable >= 4 && memcmp(name - 4, "/bin", 4) == 0)
+        {
+            name[-4] = '\0';
+            int length = Dmod_SnPrintf(path, size, "%s/views/terminal/terminal.dmv", executable);
+            if (length > 0 && (size_t)length < size && Dmod_FileAvailable(path))
+                return path;
+        }
+    }
+    return Dmod_FileAvailable(EXTERNAL_VIEW) ? EXTERNAL_VIEW : EMBEDDED_VIEW;
+}
+
 int main(int argc, char **argv)
 {
-    const char *display = NULL, *view = NULL;
+    const char *display = NULL, *view = NULL, *scrollback = NULL;
     for (int i = 1; i < argc; ++i)
     {
         if (!strcmp(argv[i], "--display") && i + 1 < argc)
             display = argv[++i];
         else if (!strcmp(argv[i], "--view") && i + 1 < argc)
             view = argv[++i];
+        else if (!strcmp(argv[i], "--scrollback-lines") && i + 1 < argc)
+            scrollback = argv[++i];
         else
             return -EINVAL;
     }
+    if (scrollback == NULL)
+        scrollback = Dmod_GetEnv("TERMINAL_SCROLLBACK_LINES");
+    unsigned history_lines = DEFAULT_SCROLLBACK_LINES;
+    if (scrollback != NULL && !parse_scrollback(scrollback, &history_lines))
+    {
+        DMOD_LOG_ERROR("terminal: scrollback must be 0..%u lines\n", MAX_SCROLLBACK_LINES);
+        return -EINVAL;
+    }
+
     const char *separator = display != NULL ? strrchr(display, '/') : NULL;
     if (separator == NULL || separator == display || separator[1] == '\0')
     {
         DMOD_LOG_ERROR("terminal: launch from PhoneUI or pass --display <display/rent>\n");
         return -EINVAL;
     }
+    char view_path[DMOD_MAX_FILE_PATH_LENGTH];
     if (view == NULL)
-    {
-        void *file = Dmod_FileOpen(EXTERNAL_VIEW, "rb");
-        view = file != NULL ? EXTERNAL_VIEW : EMBEDDED_VIEW;
-        if (file != NULL)
-            Dmod_FileClose(file);
-    }
+        view = installed_view(view_path, sizeof(view_path));
     terminal_t *term = Dmod_Malloc(sizeof(*term));
     if (term == NULL)
         return -ENOMEM;
@@ -470,6 +549,17 @@ int main(int argc, char **argv)
     }
     DMOD_LOG_INFO("terminal: using display rent %s (%ux%u)\n", display, (unsigned)width, (unsigned)height);
     vt100_init(&term->vt, TERMINAL_STANDARD_COLS, VT_ROWS);
+    if (history_lines != 0)
+    {
+        vt_history_line_t *history = Dmod_Malloc(history_lines * sizeof(*history));
+        if (history == NULL)
+        {
+            (void)libdmview_release(term->claim);
+            Dmod_Free(term);
+            return -ENOMEM;
+        }
+        vt100_set_history(&term->vt, history, history_lines);
+    }
     term->blink = true;
     term->blink_at = dmosi_get_tick_count();
     char ptmx_path[DMTTY_MAX_PATH_LEN + 1];
@@ -496,6 +586,8 @@ int main(int argc, char **argv)
     }
     close_session(term);
     (void)libdmview_release(term->claim);
+    if (term->vt.history != NULL)
+        Dmod_Free(term->vt.history);
     Dmod_Free(term);
     return result == -ENOENT ? 0 : result;
 }

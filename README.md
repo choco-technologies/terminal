@@ -18,6 +18,18 @@ The **Esc** button sends Escape to the terminal session. Tap the **54** or
 both modes reach the indicated width. Narrower displays use the number of
 columns that fit. New sessions start in standard mode.
 
+## Scrollback
+
+Drag the terminal text down to see older output and up to return to the
+current screen. Typing also returns to live output. Hiding the on-screen
+keyboard enlarges the grid and brings earlier lines back into view.
+
+Terminal keeps 128 history lines per session by default. To change the limit
+for the launcher, set `TERMINAL_SCROLLBACK_LINES` in PhoneUI's environment.
+The `--scrollback-lines N` option overrides it for a manual launch. The
+range is 0–1024 lines, and 0 disables history. History is kept in memory
+and preserves the colors of the saved lines.
+
 ## Build and install
 
 Use the `dmtty` package with the PTY API (1.5 or later) and firmware that
@@ -51,7 +63,7 @@ nearest color in that palette. Erased cells keep the active background.
 
 The first version uses a fixed-size glyph font. DEC double-width and
 double-height line commands reserve two cells per glyph with regular-height
-text. The screen does not keep a scrollback buffer.
+text.
 
 Run native tests with `ctest --test-dir build --output-on-failure` after
 configuring the x86-64 build.
